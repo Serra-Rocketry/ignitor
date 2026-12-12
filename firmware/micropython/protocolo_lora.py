@@ -61,12 +61,32 @@ def _ticks_ms():
 
 
 def _novo_epoch():
+    # Contador de boots persistido em epoch.txt. Se o filesystem for
+    # somente leitura, o contador incrementado ainda e usado neste boot.
+    contador = 0
+    try:
+        with open("epoch.txt", "r") as arquivo:
+            texto = arquivo.read().strip()
+        contador = int(texto) if texto else 0
+    except Exception:
+        contador = 0
+
+    contador = (contador + 1) & 0xFFFF
+
+    try:
+        with open("epoch.txt", "w") as arquivo:
+            arquivo.write(str(contador))
+    except Exception:
+        pass
+
+    rnd = 0
     if _os is not None:
         try:
-            return _binascii.hexlify(_os.urandom(4)).decode()
+            rnd = int(_binascii.hexlify(_os.urandom(2)).decode(), 16)
         except Exception:
-            pass
-    return "{:08X}".format(_ticks_ms() & 0xFFFFFFFF)
+            rnd = 0
+
+    return "{:04x}{:04x}".format(contador, rnd)
 
 
 def _epoch_valido(texto):

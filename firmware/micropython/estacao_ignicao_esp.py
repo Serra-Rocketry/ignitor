@@ -56,6 +56,10 @@ PIN_GATE_2_NUM     = 33
 PIN_BUZZER_NUM     = 14
 PIN_STATUS_NUM     = 25
 PIN_LED_COUNT_NUM  = 12
+PIN_LED_ESP_NUM    = 2
+
+# LED onboard ativo em nivel baixo em algumas DevKit V1.
+LED_ESP_ACTIVE_LOW = False
 
 LORA_CS    = Pin(PIN_LORA_CS_NUM, Pin.OUT, value=1)
 LORA_RESET = Pin(PIN_LORA_RESET_NUM, Pin.OUT, value=1)
@@ -67,6 +71,11 @@ PIN_GATE_2     = Pin(PIN_GATE_2_NUM, Pin.OUT, value=0)
 PIN_BUZZER     = Pin(PIN_BUZZER_NUM, Pin.OUT, value=0)
 PIN_STATUS     = Pin(PIN_STATUS_NUM, Pin.OUT, value=0)
 PIN_LED_COUNT  = Pin(PIN_LED_COUNT_NUM, Pin.OUT, value=0)
+PIN_LED_ESP    = Pin(
+    PIN_LED_ESP_NUM,
+    Pin.OUT,
+    value=1 if LED_ESP_ACTIVE_LOW else 0,
+)
 
 RELE_ACTIVE_LEVEL   = 0
 RELE_INACTIVE_LEVEL = 0 if RELE_ACTIVE_LEVEL else 1
@@ -86,6 +95,15 @@ def _set_status(valor):
 def _toggle_status():
     PIN_STATUS.value(0 if PIN_STATUS.value() else 1)
 
+def _set_led_esp(ligado):
+    if LED_ESP_ACTIVE_LOW:
+        PIN_LED_ESP.value(0 if ligado else 1)
+    else:
+        PIN_LED_ESP.value(1 if ligado else 0)
+
+def _toggle_led_esp():
+    PIN_LED_ESP.value(0 if PIN_LED_ESP.value() else 1)
+
 def buzzer_bip(duracao_ms=100):
     PIN_BUZZER.value(1)
     utime.sleep_ms(duracao_ms)
@@ -102,6 +120,7 @@ def desligar_tudo():
     _set_gate1(False)   # por ultimo o GND da bobina
     PIN_BUZZER.value(0)
     _set_status(False)
+    _set_led_esp(False)
     PIN_LED_COUNT.value(0)
 
 # =============================================================================
@@ -151,7 +170,7 @@ def _init_spi():
     for spi_id in SPI_ID_CANDIDATES:
         try:
             return SPI(spi_id,
-                       baudrate=1_000_000,
+                       baudrate=250_000,  # mais tolerante a jumper longo
                        polarity=0,
                        phase=0,
                        sck=Pin(SPI_SCK),
@@ -355,7 +374,15 @@ def lora_init(frequency=433_000_000):
 def lora_receive_mode():
     if lora_backend == "sx127x":
         return
+    _spi_write(REG_IRQ_FLAGS, 0xFF)
+    _spi_write(REG_FIFO_ADDR_PTR, 0x00)
     _spi_write(REG_OP_MODE, MODE_LORA | MODE_RX_CONT)
+
+def lora_ok():
+    try:
+        return (_spi_read(REG_OP_MODE) & 0x87) == (MODE_LORA | MODE_RX_CONT)
+    except Exception:
+        return False
 
 def lora_packet_available():
     if lora_backend == "sx127x":
@@ -385,6 +412,8 @@ def lora_read_packet():
 
     nb_bytes     = _spi_read(REG_RX_NB_BYTES)
     current_addr = _spi_read(REG_FIFO_RX_CURRENT)
+    if nb_bytes == 0:
+        return None  # radio resetou ou quadro vazio: spi.read(0) derrubava o loop
 
     _spi_write(REG_FIFO_ADDR_PTR, current_addr)
     raw = _spi_read_buf(REG_FIFO, nb_bytes)
@@ -438,7 +467,8 @@ TIMEOUT_LINK_MS   = 3000
 INTERVALO_PISCA_MS = 250
 INTERVALO_BUZZER_MS = 500
 INTERVALO_PING_BOOT_MS = 700
-INTERVALO_PISCA_STATUS_MS = 500
+INTERVALO_PING_MS = 1300  # busca PING/PONG continua (fora de fase com o comando)
+INTERVALO_PISCA_STATUS_MS = 250  # igual ao LINK_BLINK_MS do comando
 TEMPO_POS_COMPLETO_MS = 3000
 TEMPO_GAP_REARME_MS = 1500
 INTERVALO_ACK_MS = 1000
@@ -457,6 +487,26 @@ DEBUG = False  # logs de cada quadro; deixe False em voo
 
 codec = protocolo_lora.Codec()
 fire_timer = None
+t_gate_on = None    # ticks_ms em que o Q1 foi ligado
+t_gate_off = None   # preenchido pelo timer de guarda, se ele cortar primeiro
+
+
+def _guarda_ignicao(_t):
+    global t_gate_off
+    t_gate_off = utime.ticks_ms()
+    desligar_tudo()
+
+
+def _log_gate(motivo):
+    """Imprime por quanto tempo o Q1 ficou ligado e o motivo do corte."""
+    global t_gate_on, t_gate_off
+    if t_gate_on is None:
+        return
+    fim = t_gate_off if t_gate_off is not None else utime.ticks_ms()
+    print("[IGNICAO] Q1 ligado por {} ms (alvo {} ms) - corte: {}".format(
+        utime.ticks_diff(fim, t_gate_on), TEMPO_IGNICAO_MS, motivo))
+    t_gate_on = None
+    t_gate_off = None
 
 
 def _debug(texto):
@@ -492,17 +542,19 @@ def _iniciar_timer_ignicao():
         fire_timer.init(
             period=TEMPO_GUARDA_IGNICAO_MS,
             mode=Timer.ONE_SHOT,
-            callback=lambda _t: desligar_tudo(),
+            callback=_guarda_ignicao,
         )
     except Exception as exc:
         fire_timer = None
         print("[WARN] Timer de seguranca indisponivel: {}".format(exc))
 
 def executar():
+    global t_gate_on, t_gate_off
     print("[BOOT] Estacao de ignicao")
     desligar_tudo()
     buzzer_bip(300)
 
+    utime.sleep_ms(500)  # deixa os 3,3 V do SX1278 estabilizarem antes de ler o chip
     tentativas = 0
     while not lora_init(433_000_000):
         tentativas += 1
@@ -519,6 +571,8 @@ def executar():
     t_pisca = t_inicio
     led = False
     conexao = False
+    rx_ok = 0
+    rx_rej = 0
 
     while utime.ticks_diff(utime.ticks_ms(), t_inicio) < 5000:
         agora = utime.ticks_ms()
@@ -526,6 +580,7 @@ def executar():
             t_pisca = agora
             led = not led
             _set_status(led)
+            _toggle_led_esp()
         if utime.ticks_diff(agora, t_ping) >= INTERVALO_PING_BOOT_MS:
             t_ping = agora
             _enviar(MSG_PING)
@@ -533,6 +588,7 @@ def executar():
             bruto = lora_read_packet()
             decodificado = codec.decode(bruto) if bruto else None
             if decodificado:
+                rx_ok += 1
                 msg, _ciclo = decodificado
                 if msg == MSG_PING:
                     _enviar(MSG_PONG)
@@ -541,6 +597,8 @@ def executar():
                 if msg == MSG_PONG:
                     conexao = True
                     break
+            else:
+                rx_rej += 1
         utime.sleep_ms(10)
 
     if conexao:
@@ -568,6 +626,9 @@ def executar():
     ciclo_atual = None
     ciclo_bloqueado = None
     t_ultimo_arm_bloqueado = 0
+    t_ultimo_lora_check = utime.ticks_ms()
+    t_ultimo_rx_log = utime.ticks_ms()
+    t_ultimo_ping = utime.ticks_ms()
 
     try:
         wdt = WDT(timeout=8000)
@@ -582,10 +643,19 @@ def executar():
             msg = None
             ciclo_msg = 0
 
+            # Busca PING/PONG o tempo todo fora da sequencia de disparo. Na
+            # contagem e na ignicao o ARM (a cada 200 ms) ja e o keepalive, e
+            # um PING ali tira o radio do RX e pode perder ARM (timeout 500 ms).
+            if (estado not in (ESTADO_CONTAGEM, ESTADO_IGNICAO)
+                    and utime.ticks_diff(agora, t_ultimo_ping) >= INTERVALO_PING_MS):
+                t_ultimo_ping = agora
+                _enviar(MSG_PING)
+
             if lora_packet_available():
                 bruto = lora_read_packet()
                 decodificado = codec.decode(bruto) if bruto else None
                 if decodificado:
+                    rx_ok += 1
                     msg, ciclo_msg = decodificado
                     t_ultimo_link = agora
 
@@ -594,6 +664,7 @@ def executar():
                     if msg == MSG_ABORT:
                         _cancelar_timer_ignicao()
                         desligar_tudo()
+                        _log_gate("ABORT recebido")
                         if estado in (
                             ESTADO_CONTAGEM,
                             ESTADO_IGNICAO,
@@ -609,6 +680,7 @@ def executar():
 
                     _debug("[RX] {} | ciclo {} | {}".format(msg, ciclo_msg, estado))
                 else:
+                    rx_rej += 1
                     _debug("[RX] quadro ignorado")
 
             if msg == MSG_PING:
@@ -630,9 +702,26 @@ def executar():
 
             if link_ok:
                 _set_status(True)
+                _set_led_esp(True)
             elif utime.ticks_diff(agora, t_ultimo_pisca) >= INTERVALO_PISCA_STATUS_MS:
                 t_ultimo_pisca = agora
                 _toggle_status()
+                _toggle_led_esp()
+
+            # Recupera o radio se ele resetou para FSK. Somente em estados
+            # seguros, onde um reset do SX1278 nao atrapalha a sequencia.
+            if estado in (ESTADO_AGUARDANDO, ESTADO_BLOQUEADO):
+                if utime.ticks_diff(agora, t_ultimo_lora_check) >= 2000:
+                    t_ultimo_lora_check = agora
+                    if not lora_ok():
+                        print("[LORA] OP_MODE=0x{:02X} invalido; reinicializando.".format(_spi_read(REG_OP_MODE)))
+                        try:
+                            if lora_init(433_000_000):
+                                lora_receive_mode()
+                            else:
+                                print("[LORA] Reinit falhou.")
+                        except Exception as exc:
+                            print("[LORA] Reinit erro: {}".format(exc))
 
             if estado == ESTADO_AGUARDANDO:
                 PIN_LED_COUNT.value(0)
@@ -708,6 +797,8 @@ def executar():
                     _iniciar_timer_ignicao()
                     _set_rele(True)
                     _set_gate2(True)
+                    t_gate_on = utime.ticks_ms()
+                    t_gate_off = None
                     _status(ESTADO_IGNICAO, ciclo_atual)
                     print("[IGNICAO] Rele e Q1 acionados")
                     t_inicio_ignicao = agora
@@ -727,6 +818,7 @@ def executar():
                         motivo = "sinal perdido"
                     _cancelar_timer_ignicao()
                     desligar_tudo()
+                    _log_gate(motivo)
                     print("[SEGURANCA] {} durante a ignicao".format(motivo))
                     _status(MSG_ABORT, ciclo_atual or 0)
                     sinalizar_erro(4)
@@ -743,6 +835,7 @@ def executar():
                     _set_gate2(False)
                     _set_rele(False)
                     _set_gate1(False)
+                    _log_gate("fim normal")
                     ciclo_done = ciclo_atual or 0
                     for _ in range(3):
                         _enviar(MSG_DONE, ciclo_done)
@@ -800,6 +893,10 @@ def executar():
                         print(
                             "[ARM] Ciclo {} aguardando gap de rearme".format(ciclo_msg)
                         )
+
+            if DEBUG and utime.ticks_diff(agora, t_ultimo_rx_log) >= 5000:
+                t_ultimo_rx_log = agora
+                print("[RX] ok={} rej={}".format(rx_ok, rx_rej))
 
             if wdt:
                 wdt.feed()

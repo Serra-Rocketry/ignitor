@@ -50,6 +50,21 @@ mpremote connect COM5 fs cp firmware/micropython/logo_serra.py :logo_serra.py
 Na ignição, troque `estacao_comando_esp.py` por `estacao_ignicao_esp.py` e não
 copie `ssd1306.py` nem `logo_serra.py`.
 
+No comando, o terminal USB aceita `status`, `ping`, `bench on`, `bench off`,
+`log on`, `log off`, `arm`, `abort` e `help`. O firmware de voo nasce com `arm`
+bloqueado; `bench on` libera o armamento pelo terminal até o próximo reset. O
+link LoRa e o J8 continuam obrigatórios. O log de cada quadro LoRa fica
+desligado por padrão; use `log on` só durante a depuração.
+
+Ao atualizar o comando com o `main.py` já rodando, o watchdog de 8 s pode
+reiniciar a placa no meio da cópia. Remova o `main.py` antes, resete e copie:
+
+```bash
+mpremote connect COM5 fs rm :main.py
+mpremote connect COM5 reset
+mpremote connect COM5 fs cp firmware/micropython/estacao_comando_esp.py :main.py
+```
+
 ## 4. Teste
 
 1. Antenas conectadas.

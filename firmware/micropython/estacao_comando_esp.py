@@ -53,8 +53,15 @@ PIN_DIO0  = 17
 PIN_LED_YELLOW = 25  # status / link / armamento
 PIN_LED_RED    = 12  # ACK e confirmacao
 PIN_LED_LINK   = 26  # LED do botao
+PIN_LED_ESP    = 2   # LED onboard do ESP32
 PIN_BUZZER     = 14
 PIN_BUTTON     = 27  # ativo em baixo, pull-up interno
+# False: apertado = GND (botao NA). True: apertado = pino solto/alto (botao NF).
+# ATENCAO: com True, um fio rompido no D27 e lido como botao apertado.
+BUTTON_ACTIVE_HIGH = False
+
+# LED onboard ativo em nivel baixo em algumas DevKit V1.
+LED_ESP_ACTIVE_LOW = False
 
 # ── OLED ─────────────────────────────────────────────────────────
 PIN_I2C_SDA = 21
@@ -64,7 +71,14 @@ OLED_W      = 128
 OLED_H      = 64
 
 # ── Tempos (ms) ──────────────────────────────────────────────────
-SERIAL_ARM_ENABLED = False    # nunca habilitar no firmware de voo
+# Armamento pelo terminal USB (modo bancada). O firmware de voo nasce
+# bloqueado; digite "bench on" no REPL para liberar "arm" ate o reset.
+# A ignicao continua exigindo link LoRa e o J8 fechado.
+SERIAL_ARM_ENABLED = False
+
+# Loga cada quadro LoRa (PING/PONG/ARM...) no serial. Desligado por padrao
+# para nao inundar o terminal; use "log on" no REPL quando precisar depurar.
+LOG_QUADROS = False
 
 HOLD_REQUIRED_MS   = 10_000  # tempo que o botão deve ficar pressionado
 DEBOUNCE_MS        = 50      # janela de debounce
@@ -73,6 +87,7 @@ RETRANSMIT_MS      = 200     # intervalo entre re-envios do ARM_CONFIRMED
 PING_INTERVAL_MS   = 1_000   # intervalo de PING no IDLE
 LINK_TIMEOUT_MS    = 3_000   # sem nenhum quadro valido neste tempo = aborta
 LINK_BLINK_MS      = 250     # pisca LED de link enquanto desconectado
+LOG_STATUS_MS      = 10_000  # resumo curto no serial durante o IDLE
 FINALIZE_DELAY_MS  = 3_000   # espera apos ignicao concluida
 
 # ── Mensagens LoRa ───────────────────────────────────────────────
@@ -109,7 +124,7 @@ OLED_OK = False
 
 try:
     from ssd1306 import SSD1306_I2C
-    _i2c = I2C(0, scl=Pin(PIN_I2C_SCL), sda=Pin(PIN_I2C_SDA), freq=100000)
+    _i2c = I2C(0, scl=Pin(PIN_I2C_SCL), sda=Pin(PIN_I2C_SDA), freq=400000)
     if OLED_ADDR in _i2c.scan():
         oled = SSD1306_I2C(OLED_W, OLED_H, _i2c, OLED_ADDR)
         OLED_OK = True
@@ -215,7 +230,7 @@ class Buzzer:
             try:
                 if self._pwm is None:
                     self._pwm = PWM(self.pin)
-                self._pwm.freq(freq)
+                self._pwm.freq(freq * 4)  # 2 oitavas acima: buzzer soa bem mais alto
                 try:
                     self._pwm.duty_u16(32768)
                 except AttributeError:
@@ -506,15 +521,33 @@ class LoRaRadio:
         if self._backend == "sx127x":
             return True
         if self._backend == "mock":
-            return self.tentar_nativo()
+            if not self.tentar_nativo():
+                return False
+
         try:
             version = self._native_read_reg(REG_VERSION)
+            modo = self._native_read_reg(REG_OP_MODE)
         except Exception:
             version = 0
+            modo = 0
+
         if version != 0x12:
-            print("[LoRa] SX1278 nao responde mais; voltando para mock.")
+            print("[LoRa] SX1278 nao responde (REG_VERSION=0x{:02X}); mock.".format(version))
             self._backend = "mock"
             return False
+
+        # Bit 3 (LowFrequencyMode) pode variar; o resto precisa ser LoRa/RX.
+        if (modo & 0x87) != (MODE_LORA | MODE_RX_CONT):
+            print("[LoRa] OP_MODE=0x{:02X} fora de LoRa/RX; reinicializando.".format(modo))
+            try:
+                ok = self._init_native(verbose=False)
+            except Exception as exc:
+                print("[LoRa] Reinit falhou: {}".format(exc))
+                ok = False
+            if not ok:
+                self._backend = "mock"
+                return False
+
         return True
 
     def _native_send_packet(self, payload):
@@ -555,6 +588,8 @@ class LoRaRadio:
 
         nb_bytes = self._native_read_reg(REG_RX_NB_BYTES)
         current_addr = self._native_read_reg(REG_FIFO_RX_CURRENT)
+        if nb_bytes == 0:
+            return None  # radio resetou ou quadro vazio
         self._native_write_reg(REG_FIFO_ADDR_PTR, current_addr)
         raw = self._native_read_buf(REG_FIFO, nb_bytes)
 
@@ -572,7 +607,8 @@ class LoRaRadio:
                 self._native_send_packet(message.encode("utf-8"))
         except Exception as exc:
             print(f"[WARN] Falha no envio LoRa ({self._backend}): {exc}")
-        print(f"[LoRa TX] → {message}")
+        if LOG_QUADROS:
+            print(f"[LoRa TX] → {message}")
 
     @property
     def backend(self):
@@ -590,13 +626,15 @@ class LoRaRadio:
                 if payload is None:
                     return None
                 msg = bytes(payload).decode("utf-8", "ignore").strip()
-                print(f"[LoRa RX] ← {msg}")
+                if LOG_QUADROS:
+                    print(f"[LoRa RX] ← {msg}")
                 return msg
 
             if self._backend == "native":
                 msg = self._native_receive_packet()
                 if msg:
-                    print(f"[LoRa RX] ← {msg}")
+                    if LOG_QUADROS:
+                        print(f"[LoRa RX] ← {msg}")
                     return msg
         except Exception as exc:
             print(f"[WARN] Falha na leitura LoRa ({self._backend}): {exc}")
@@ -621,6 +659,11 @@ class CommandStation:
         self.buzzer     = Pin(PIN_BUZZER,     Pin.OUT, value=0)
         self.musica      = Buzzer(self.buzzer)
         self.led_link   = Pin(PIN_LED_LINK,   Pin.OUT, value=0)
+        self.led_esp    = Pin(
+            PIN_LED_ESP,
+            Pin.OUT,
+            value=1 if LED_ESP_ACTIVE_LOW else 0,
+        )
         self.button     = Pin(PIN_BUTTON,     Pin.IN,  Pin.PULL_UP)
         self.lora       = LoRaRadio()
         print(f"[CMD] Backend LoRa ativo: {self.lora.backend}")
@@ -640,6 +683,7 @@ class CommandStation:
         # Debounce do botao para evitar leituras falsas.
         self._last_btn_change_ms = 0
         self._btn_stable_state = True   # True significa botao solto (pull-up)
+        self._btn_last_raw = True
 
         # Estado de toggle para o efeito de piscar.
         self._blink_on = False
@@ -657,7 +701,7 @@ class CommandStation:
         self._last_peer_ms = None
         self._last_no_link_warn_ms = 0
         self._last_link_blink_ms = 0
-        self._last_mock_warn_ms = 0
+        self._last_status_log_ms = 0
         self._need_release = True
         self._ciclo = 0
         self._ultimo_ciclo_confirmado = 0
@@ -665,6 +709,8 @@ class CommandStation:
         self.ign_status = "AGUARDANDO"
         self.last_msg = ""
         self._last_display_ms = 0
+        self._rx_ok = 0
+        self._rx_rej = 0
 
         try:
             self._wdt = WDT(timeout=8000)
@@ -699,9 +745,37 @@ class CommandStation:
             self._serial_buf += ch
 
     def _process_serial(self, cmd):
-        if cmd == "arm":
+        global SERIAL_ARM_ENABLED, LOG_QUADROS
+
+        if cmd in ("help", "ajuda", "?"):
+            print("[SERIAL] status | ping | bench on | bench off | log on | log off")
+            print("[SERIAL] arm | abort")
+            print("[SERIAL] 'bench on' libera arm pelo terminal ate o reset.")
+        elif cmd in ("bench", "bancada"):
+            print("[SERIAL] Modo bancada: {}.".format(
+                "LIGADO" if SERIAL_ARM_ENABLED else "desligado"))
+        elif cmd in ("bench on", "bancada on"):
+            if self.state != State.IDLE:
+                print("[SERIAL] bench on ignorado no estado {}.".format(self.state))
+                return
+            SERIAL_ARM_ENABLED = True
+            print("[SERIAL] Modo bancada LIGADO: 'arm' liberado ate o reset.")
+            print("[SERIAL] Use carga dummy. Link LoRa e J8 continuam obrigatorios.")
+        elif cmd in ("bench off", "bancada off"):
+            SERIAL_ARM_ENABLED = False
+            print("[SERIAL] Modo bancada desligado.")
+        elif cmd in ("log on", "debug on"):
+            LOG_QUADROS = True
+            print("[SERIAL] Log de quadros LoRa LIGADO.")
+        elif cmd in ("log off", "debug off"):
+            LOG_QUADROS = False
+            print("[SERIAL] Log de quadros LoRa desligado.")
+        elif cmd in ("log", "debug"):
+            print("[SERIAL] Log de quadros: {}.".format(
+                "LIGADO" if LOG_QUADROS else "desligado"))
+        elif cmd == "arm":
             if not SERIAL_ARM_ENABLED:
-                print("[SERIAL] arm desabilitado no firmware de voo.")
+                print("[SERIAL] arm bloqueado no firmware de voo. Digite 'bench on'.")
                 return
             if self.state != State.IDLE:
                 print("[SERIAL] arm ignorado no estado {}.".format(self.state))
@@ -736,23 +810,34 @@ class CommandStation:
         Implementa debounce por tempo: só atualiza o estado estável
         após DEBOUNCE_MS ms de sinal constante.
         """
-        raw = self.button.value() == 0   # active-low
+        raw = self.button.value() == (1 if BUTTON_ACTIVE_HIGH else 0)
         now = utime.ticks_ms()
 
-        if raw != self._btn_stable_state:
-            if utime.ticks_diff(now, self._last_btn_change_ms) >= DEBOUNCE_MS:
-                self._btn_stable_state   = raw
-                self._last_btn_change_ms = now
+        # So troca o estado depois de DEBOUNCE_MS com a leitura bruta parada.
+        # Antes, um unico ruido (ex.: PWM do buzzer) virava "botao solto".
+        if raw != self._btn_last_raw:
+            self._btn_last_raw = raw
+            self._last_btn_change_ms = now
+        elif (raw != self._btn_stable_state
+              and utime.ticks_diff(now, self._last_btn_change_ms) >= DEBOUNCE_MS):
+            self._btn_stable_state = raw
 
         return self._btn_stable_state
 
     # ─────────────────────────────────────────
     #  CONTROLE DE SAÍDAS
     # ─────────────────────────────────────────
+    def _set_led_esp(self, ligado):
+        if LED_ESP_ACTIVE_LOW:
+            self.led_esp.value(0 if ligado else 1)
+        else:
+            self.led_esp.value(1 if ligado else 0)
+
     def _all_off(self):
         """Desliga todos os indicadores visuais e sonoros."""
         self.led_yellow.value(0)
         self.led_red.value(0)
+        self._set_led_esp(False)
         self.musica.parar()
         self._blink_on = False
 
@@ -762,8 +847,9 @@ class CommandStation:
     def _note_status(self, body):
         if body and body.startswith(MSG_STATUS):
             status = body[len(MSG_STATUS):]
-            if status in STATUS_VALIDOS:
+            if status in STATUS_VALIDOS and status != self.ign_status:
                 self.ign_status = status
+                print("[CMD] Ignicao: {}".format(status))
 
     def _handle_status(self, body, ciclo):
         if not body or not body.startswith(MSG_STATUS):
@@ -789,9 +875,11 @@ class CommandStation:
 
         decodificado = self.codec.decode(bruto)
         if not decodificado:
+            self._rx_rej += 1
             print("[CMD] Quadro LoRa ignorado.")
             return None, 0, False
 
+        self._rx_ok += 1
         body, ciclo = decodificado
         self._last_peer_ms = now
         self._note_status(body)
@@ -835,11 +923,13 @@ class CommandStation:
         if self._link_ok:
             self.led_link.value(1)
             self.led_yellow.value(1)
+            self._set_led_esp(True)
         else:
             self.led_yellow.value(0)
             if utime.ticks_diff(now, self._last_link_blink_ms) >= LINK_BLINK_MS:
                 self._last_link_blink_ms = now
                 self.led_link.value(0 if self.led_link.value() else 1)
+                self.led_esp.value(0 if self.led_esp.value() else 1)
 
     def _blink_tick(self):
         """Alterna apenas o LED amarelo em BLINK_INTERVAL_MS."""
@@ -934,9 +1024,21 @@ class CommandStation:
 
         self._refresh_link(now)
 
-        if self.lora.backend == "mock" and utime.ticks_diff(now, self._last_mock_warn_ms) >= 3000:
-            self._last_mock_warn_ms = now
-            print("[CMD] RADIO EM MOCK: verifique cabos SPI/energia do SX1278 no comando.")
+        if utime.ticks_diff(now, self._last_status_log_ms) >= LOG_STATUS_MS:
+            self._last_status_log_ms = now
+            radio = self.lora.backend.upper()
+            if self.lora.backend == "mock":
+                radio += " (SPI/3V3)"
+            print(
+                "[CMD] IDLE | link {} | radio {} | ign {} | ciclo {} | rx ok {} rej {}".format(
+                    "OK" if self._link_ok else "--",
+                    radio,
+                    self.ign_status,
+                    self._ciclo,
+                    self._rx_ok,
+                    self._rx_rej,
+                )
+            )
 
         if self._need_release:
             if self._button_pressed():
