@@ -25,6 +25,7 @@
 *.wrl binary
 *.3mf binary
 *.fzz binary
+*.fzpz binary
 *.drl binary
 *.gbr binary
 *.gbl binary

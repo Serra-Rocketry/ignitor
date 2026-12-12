@@ -4,6 +4,13 @@ Baseado em [Keep a Changelog](https://keepachangelog.com) e [Versionamento Semâ
 
 ## [Não lançado] - 2026-11-06
 
+### Adicionado
+- Diagramas de protoboard em Fritzing com ESP32 DevKit V1 para as duas
+  estações; as versões Pico foram para `hardware/fritzing/legado/`.
+- C1/C2/C3 padronizados com o mesmo capacitor cerâmico de protoboard
+  (100 µF, 10 µF e 100 nF) e fios do RA-02/I2C reorganizados para ficarem
+  visíveis.
+
 ### Corrigido
 - Ignição mantém a janela de 2 s durante toda a queima; antes abortava em
   ~500 ms por usar um timestamp congelado.

@@ -98,6 +98,19 @@ antes de energizar.
 | R3 | 470 Ω | base do BC337 |
 | R1/R7/R8 | 220 Ω | LEDs |
 
+## Diagramas de montagem
+
+Diagramas de protoboard feitos para novos membros. Abra o `.fzz` no Fritzing e
+use a aba **Protoboard**:
+
+- [Comando](images/schematics/estacao-comando_bb.png) ·
+  `hardware/fritzing/ESTACAO DE COMANDO.fzz`
+- [Ignição](images/schematics/estacao-ignicao_bb.png) ·
+  `hardware/fritzing/ESTACAO DE IGNICAO.fzz`
+
+As parts usadas e as versões antigas (Pico) ficam em `fritzing/parts/` e
+`fritzing/legado/`. O esquemático elétrico oficial é o do KiCad.
+
 ## Antes de energizar
 
 - Antena LoRa conectada.
