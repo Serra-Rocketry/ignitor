@@ -1,125 +1,56 @@
-# Plano de Testes
+# Testes
 
-## Objetivos
-
-- Validar comunicacao LoRa bidirecional entre as estacoes.
-- Confirmar sequencia de seguranca com botao mantido por 5 s.
-- Testar feedback visual (LEDs) e sonoro (buzzers).
-- Verificar abort manual e abort por timeout.
-
-## Requisito Inicial
-
-Antes de qualquer teste, confirme as duas antenas LoRa conectadas e apertadas.
-
-## Testes Prioritarios
-
-### 1. Comunicacao LoRa Basica
-
-Objetivo: confirmar `PING/PONG` de forma estavel.
-
-Checklist:
-
-- [ ] Comando envia `PING` e ignicao responde `PONG`.
-- [ ] LED amarelo acende nas duas estacoes quando conectadas.
-- [ ] Ao desligar uma estacao, timeout de link ocorre conforme esperado.
-
-Procedimento:
-
-1. Ligar as duas estacoes a 1 m.
-2. Observar serial e LEDs.
-3. Repetir em 10 m, 50 m, 100 m e 500 m.
-4. Registrar RSSI e perdas.
-
-### 2. Sequencia de Ignicao Completa
-
-Objetivo: validar contagem e acionamento final.
-
-Checklist:
-
-- [ ] Botao mantido por 5 s.
-- [ ] LED vermelho pisca durante contagem.
-- [ ] Buzzer da ignicao emite 5 apitos.
-- [ ] Saida de ignicao aciona por 2 s.
-- [ ] Comando recebe `IGNITION_COMPLETE`.
-
-Procedimento:
-
-1. Conectar carga dummy na saida de ignicao.
-2. Segurar botao de ignicao por 5 s.
-3. Confirmar acionamento apenas no final da contagem.
-
-### 3. Abort Manual
-
-Objetivo: garantir cancelamento ao soltar o botao.
-
-Checklist:
-
-- [ ] Botao solto antes de 5 s envia `ABORT`.
-- [ ] Contagem para imediatamente.
-- [ ] Ignitor nao e acionado.
-
-Procedimento:
-
-1. Iniciar contagem.
-2. Soltar no 2o ou 3o apito.
-3. Repetir cinco vezes.
-
-### 4. Abort por Timeout
-
-Objetivo: abortar em perda de `ARM_CONFIRMED`.
-
-Checklist:
-
-- [ ] Durante contagem, interromper link/comando.
-- [ ] Ignicao detecta timeout (> 500 ms).
-- [ ] Estado de erro e sinalizado.
-- [ ] Ignitor nao e acionado.
-
-### 5. Alcance em Campo
-
-Objetivo: determinar alcance confiavel do enlace.
-
-Checklist:
-
-- [ ] Executar testes em linha de visao.
-- [ ] Avaliar 50 m, 100 m, 200 m, 500 m e 1 km.
-- [ ] Registrar taxa de sucesso e RSSI.
-
-## Scripts de Bancada
-
-Arquivos da pasta `test/`:
-
-- `mp_lora_radio.py`: modulo comum de radio.
-- `mp_teste_conexao.py`: link `PING/PONG` com estatisticas.
-- `mp_teste_envio_dados.py`: envio `DATA` com `ACK` e retry.
-
-Uso em duas placas:
-
-1. Copiar `mp_lora_radio.py` e o script desejado.
-2. Ajustar `ROLE` no topo.
-3. `initiator` e `responder` para teste de conexao.
-4. `tx` e `rx` para teste de envio de dados.
-
-Os scripts seguem a configuracao de radio em `firmware/micropython/`.
-
-## Execucao
-
-### Testes Automatizados
+## No PC
 
 ```bash
-cd test
-python run_tests.py --all
-python run_tests.py --lora
-python run_tests.py --ignition
+python -m pytest test/ -q
 ```
 
-### Testes Manuais
+O `test_firmware.py` confere:
 
-Seguir os procedimentos acima e registrar resultado em `docs/README_TESTS.md`.
+- sintaxe dos dois firmwares;
+- pinagem da ignição e do comando;
+- tempos de segurança (10 s de contagem, 2 s de ignição, 500 ms de timeout);
+- protocolo LoRa;
+- relé ativo em baixo e gates nascendo desligados;
+- scripts de bancada.
 
-## Seguranca
+O `test_simulacao.py` roda as duas estações juntas no PC, com relógio virtual e
+rádio half-duplex: disparo completo, aborto, reinício do comando, reset do
+SX1278 e perda de pacotes. Não substitui o teste nas placas.
 
-- Nunca usar ignitor real em bancada.
-- Sempre usar carga dummy.
-- Manter pessoas a pelo menos 10 m.
-- Usar EPI adequado durante testes energizados.
+## Na bancada
+
+Os scripts ficam em `test/bancada/` e vão para a placa junto com os módulos que eles importam. Use carga dummy no lugar do ignitor.
+
+| Script | Placa | O que testa |
+|---|---|---|
+| `mp_teste_rele.py` | ESP32 | módulo relé, Q2 e intertravamento |
+| `mp_teste_transistor.py` | ESP32 | cadeia Q1/Q2, ordem de arme e desarme |
+| `mp_teste_comum.py` | apoio | buzzer, botão, OLED e telas |
+| `mp_lora_radio.py` | apoio | rádio SX1278 |
+| `mp_logo_serra.py` | apoio | bitmap da logo para o OLED |
+| `mp_ativar_10s.py` | ESP32 | cadeia inteira de ignição por 10 s, sem LoRa |
+| `mp_gate_q1_fixo.py` | ESP32 | gate do Q1 fixo em 3,3 V para medir Vgs/Vds |
+| `mp_osciloscopio_q1.py` | ESP32 | pulsos no gate do Q1 para o osciloscópio |
+| `mp_pwm_q1.py` | ESP32 | PWM no gate do Q1 para o osciloscópio |
+
+## Estresse LoRa
+
+Os scripts de `test/estresse/` gravam um firmware de teste como `main.py` nas duas
+placas (o relé não é acionado), monitoram os seriais e salvam os logs em `logs/`.
+Precisam de `mpremote` e `pyserial`. Depois do teste, grave o firmware de novo.
+
+```bash
+python test/estresse/run_stress.py --a COM13 --b COM7 --driver native --minutes 30
+python test/estresse/analyze.py logs/<carimbo>_<driver>
+```
+
+`--a` é a porta do comando e `--b` a da ignição.
+
+## Antes de energizar
+
+1. Antenas LoRa conectadas.
+2. Carga dummy no lugar do ignitor.
+3. Botão solto e J8 aberto na ignição.
+4. Fonte limitada ou fusível no laço de disparo.

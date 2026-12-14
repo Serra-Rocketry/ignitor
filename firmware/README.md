@@ -1,73 +1,29 @@
-# Firmware - Serra Rocketry Ignitor
+# Firmware
 
-Repositorio de firmware e arquivos auxiliares do projeto.
+Dois firmwares, um por estação. A placa é a mesma; mudam os periféricos
+montados e o código.
 
-## Estrutura Atual
+| Estação | Arquivo | Placa |
+| --- | --- | --- |
+| Comando | `micropython/estacao_comando_esp.py` | ESP32 DevKit V1 + OLED |
+| Ignição | `micropython/estacao_ignicao_esp.py` | ESP32 DevKit V1 |
 
-```text
-firmware/
-├── micropython/
-│   ├── estacao_comando.py
-│   ├── estacao_ignicao.py
-│   ├── estacao_ignicao_esp.py
-│   ├── sx127x.py
-│   └── config_lora.py
-└── data/
-    ├── index.html
-    ├── script.js
-    ├── style.css
-    └── hammer.min.js
-```
+O comando usa `ssd1306.py` e `logo_serra.py`. A ignição não usa OLED.
 
-## Firmware Oficial (MicroPython)
+As versões para Raspberry Pi Pico ficam em `micropython/legacy/` e não são
+usadas nas placas atuais.
 
-| Estacao | Arquivo | Placa alvo | Salvar como |
-| --- | --- | --- | --- |
-| Comando | [micropython/estacao_comando.py](./micropython/estacao_comando.py) | Raspberry Pi Pico | `main.py` |
-| Ignicao (principal) | [micropython/estacao_ignicao_esp.py](./micropython/estacao_ignicao_esp.py) | ESP32-C3 SuperMini | `main.py` |
-| Ignicao (legado) | [micropython/estacao_ignicao.py](./micropython/estacao_ignicao.py) | Raspberry Pi Pico | `main.py` |
+## Gravação
 
-Arquivos de suporte:
+- `estacao_comando_esp.py` → `main.py` no comando.
+- `estacao_ignicao_esp.py` → `main.py` na ignição.
+- `ssd1306.py` e `logo_serra.py` → raiz do comando.
 
-- [micropython/sx127x.py](./micropython/sx127x.py)
-- [micropython/config_lora.py](./micropython/config_lora.py)
+Guia completo: [../docs/INSTALL.md](../docs/INSTALL.md).
 
-Pinagem completa e BOM:
+## Segurança
 
-- [../hardware/README.md](../hardware/README.md#pinagem)
-
-## Pasta data
-
-A pasta [data](./data) contem arquivos web auxiliares para experimentos e interfaces locais.
-Ela nao substitui os scripts MicroPython de operacao das estacoes.
-
-## Gravacao nas Placas
-
-Guia rapido de envio:
-
-- [../docs/README_ENVIO.md](../docs/README_ENVIO.md)
-
-Guia de instalacao completo:
-
-- [../docs/INSTALL.md](../docs/INSTALL.md#4-gravar-firmware)
-
-## Debug Serial
-
-```bash
-screen /dev/ttyACM0 115200
-```
-
-Exemplo de logs esperados:
-
-```text
-[LoRa] SX1278 inicializado em 433 MHz.
-[CMD] Link com ignicao: OK
-[CMD] ACK recebido da base de ignicao.
-[CMD] IGNITION_COMPLETE recebido.
-```
-
-## Seguranca
-
-- Sempre conectar antena LoRa antes de energizar.
-- Testar primeiro com carga dummy (LED/lampada).
-- Manter distancia segura durante qualquer teste operacional.
+- Carga dummy antes de ignitor real.
+- Antena LoRa conectada antes de energizar.
+- J8 aberto fora do teste.
+- Não alterar a ordem relé → Q1 → Q1 → relé sem revisar os testes.

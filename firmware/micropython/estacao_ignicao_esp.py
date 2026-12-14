@@ -1,31 +1,23 @@
-# ==============================================================================
-#   ESTAÇÃO DE IGNIÇÃO DE FOGUETES - RECEPTOR/ATUADOR # type: ignore
-#   Hardware: ESP32-C3 SuperMini + LoRa SX1278 (433 MHz) # type: ignore
-#   Protocolo: SPI
-# ==============================================================================
-#
-#   MAPEAMENTO DE PINOS: # type: ignore
-#   ESP32-C3 SuperMini (fixo):
-#   - LoRa SPI: SCK=GPIO4, MOSI=GPIO6, MISO=GPIO5, CS=GPIO7, RESET=GPIO3, DIO0=GPIO21
-#   - Ignicao: RELE=GPIO10, BUZZER=GPIO1, LED_VERMELHO=GPIO0, LED_AMARELO=GPIO20
-#   - LED_LINK interno: GPIO8 (pisca no boot, fixo ao conectar)
-#   (se sua placa usar outra serigrafia, ajuste os PIN_*_NUM abaixo)
-#
-#   LÓGICA DE SEGURANÇA:
-#   - O Relê é inicializado em BAIXO e SÓ é ativado após
-#     5 segundos contínuos de sinal "ARM_CONFIRMED".
-#   - Qualquer interrupção do sinal (>500 ms) ou recepção
-#     de "ABORT" reseta imediatamente a contagem.
-#   - O sistema usa ticks_ms() para temporização não-bloqueante,
-#     garantindo que o rádio continue sendo lido durante a contagem.
-#   - A estacao inicia diretamente apos energizacao pela chave geral.
-# ==============================================================================
+"""Estacao de ignicao - ESP32 DevKit V1 (30 pinos).
+
+Mesma placa da estacao de comando. Esta variante leva rele, Q1/Q2,
+LEDs e buzzer; nao tem botao, OLED, EXP nem ADC.
+
+Pinos:
+  LoRa SCK=18  MISO=19  MOSI=23  CS=4  RESET=16  DIO0=17
+  RELE=32 (ativo em baixo)  GATE_1=13  GATE_2=33
+  LED status=25  LED contagem=12  Buzzer=14
+"""
 
 import utime
-from machine import Pin, SPI
+import protocolo_lora
+from machine import Pin, SPI, WDT
 
-# No ESP32-C3 deste projeto, preferimos o driver nativo (sem dependencias extras)
-# para evitar erros de import do pacote legado sx127x.
+try:
+    from machine import Timer
+except ImportError:
+    Timer = None
+
 USE_SX127X_DRIVER = False
 
 if USE_SX127X_DRIVER:
@@ -34,66 +26,102 @@ if USE_SX127X_DRIVER:
         SX127X_DRIVER_AVAILABLE = True
     except Exception as exc:
         SX127X_DRIVER_AVAILABLE = False
-        print("[WARN] sx127x indisponivel na Ignicao ({}) - usando driver nativo SX1278.".format(exc))
+        print("[WARN] sx127x indisponivel ({}); usando driver nativo.".format(exc))
 else:
     SX127X_DRIVER_AVAILABLE = False
-    print("[BOOT] Driver nativo SX1278 selecionado (sx127x desativado).")
+    print("[BOOT] Driver nativo SX1278.")
 
-# =============================================================================
-#  DEFINIÇÃO DE PINOS (ESP32-C3 SuperMini)
-# =============================================================================
-# Se o firmware da sua placa mapear SPI em outro peripheral, troque a ordem.
-SPI_ID_CANDIDATES = (1, 2)
-SPI_SCK  = 4
-SPI_MOSI = 6
-SPI_MISO = 5
-SPI_DIO0 = 21
+LORA_PARAMS = {
+    "frequency"       : 433e6,
+    "bandwidth"       : 125e3,
+    "spreading_factor": 7,
+    "coding_rate"     : 5,
+    "output_power"    : 17,
+    "rx_crc"          : True,
+}
 
-PIN_LORA_CS_NUM    = 7
-PIN_LORA_RESET_NUM = 3
+# --- pinos ---
+SPI_ID_CANDIDATES = (2, 1)
+SPI_SCK = 18
+SPI_MOSI = 23
+SPI_MISO = 19
+SPI_DIO0 = 17
 
-PIN_RELE_NUM         = 10
-PIN_BUZZER_NUM       = 1
-PIN_LED_VERMELHO_NUM = 0
-PIN_LED_AMARELO_NUM  = 20
-PIN_LED_LINK_NUM     = 8   # LED interno do ESP32-C3 SuperMini
+PIN_LORA_CS_NUM    = 4
+PIN_LORA_RESET_NUM = 16
+PIN_LORA_DIO0_NUM  = 17
+PIN_RELE_NUM       = 32
+PIN_GATE_1_NUM     = 13
+PIN_GATE_2_NUM     = 33
+PIN_BUZZER_NUM     = 14
+PIN_STATUS_NUM     = 25
+PIN_LED_COUNT_NUM  = 12
+PIN_LED_ESP_NUM    = 2
 
-# Em algumas placas o LED interno pode ser ativo em nivel baixo.
-LED_LINK_ACTIVE_LOW  = False
+# LED onboard ativo em nivel baixo em algumas DevKit V1.
+LED_ESP_ACTIVE_LOW = False
 
-# Ajuste para 0 caso seu modulo de rele seja acionado em nivel baixo.
-RELE_ACTIVE_LEVEL    = 1
-RELE_INACTIVE_LEVEL  = 0 if RELE_ACTIVE_LEVEL else 1
+LORA_CS    = Pin(PIN_LORA_CS_NUM, Pin.OUT, value=1)
+LORA_RESET = Pin(PIN_LORA_RESET_NUM, Pin.OUT, value=1)
+LORA_DIO0  = Pin(PIN_LORA_DIO0_NUM, Pin.IN)
 
-# Pinos de controle do SX1278
-LORA_CS    = Pin(PIN_LORA_CS_NUM, Pin.OUT, value=1)  # NSS: HIGH = modulo desmarcado
-LORA_RESET = Pin(PIN_LORA_RESET_NUM, Pin.OUT, value=1)  # RESET: LOW por 10ms para resetar
-LORA_DIO0  = Pin(SPI_DIO0, Pin.IN)
+PIN_RELE       = Pin(PIN_RELE_NUM, Pin.OUT, value=1)
+PIN_GATE_1     = Pin(PIN_GATE_1_NUM, Pin.OUT, value=0)
+PIN_GATE_2     = Pin(PIN_GATE_2_NUM, Pin.OUT, value=0)
+PIN_BUZZER     = Pin(PIN_BUZZER_NUM, Pin.OUT, value=0)
+PIN_STATUS     = Pin(PIN_STATUS_NUM, Pin.OUT, value=0)
+PIN_LED_COUNT  = Pin(PIN_LED_COUNT_NUM, Pin.OUT, value=0)
+PIN_LED_ESP    = Pin(
+    PIN_LED_ESP_NUM,
+    Pin.OUT,
+    value=1 if LED_ESP_ACTIVE_LOW else 0,
+)
 
-# Atuadores e Indicadores
-PIN_RELE         = Pin(PIN_RELE_NUM, Pin.OUT, value=RELE_INACTIVE_LEVEL)
-PIN_BUZZER       = Pin(PIN_BUZZER_NUM, Pin.OUT, value=0)
-PIN_LED_VERMELHO = Pin(PIN_LED_VERMELHO_NUM, Pin.OUT, value=0)  # Vermelho: Pisca em contagem/erro, ON ignicao
-PIN_LED_AMARELO  = Pin(PIN_LED_AMARELO_NUM, Pin.OUT, value=0)  # Amarelo: ON quando conectado/ativo
-PIN_LED_LINK     = Pin(PIN_LED_LINK_NUM, Pin.OUT, value=0)  # LED interno: status de conexao
+RELE_ACTIVE_LEVEL   = 0
+RELE_INACTIVE_LEVEL = 0 if RELE_ACTIVE_LEVEL else 1
 
 def _set_rele(ligado):
     PIN_RELE.value(RELE_ACTIVE_LEVEL if ligado else RELE_INACTIVE_LEVEL)
 
-def _set_led_link(ligado):
-    if LED_LINK_ACTIVE_LOW:
-        PIN_LED_LINK.value(0 if ligado else 1)
-    else:
-        PIN_LED_LINK.value(1 if ligado else 0)
+def _set_gate1(ligado):
+    PIN_GATE_1.value(1 if ligado else 0)
 
-LORA_PARAMS = {
-    "frequency"         : 433e6,
-    "bandwidth"         : 125e3,
-    "spreading_factor"  : 7,
-    "coding_rate"       : 5,
-    "output_power"      : 17,
-    "rx_crc"            : True,
-}
+def _set_gate2(ligado):
+    PIN_GATE_2.value(1 if ligado else 0)
+
+def _set_status(valor):
+    PIN_STATUS.value(1 if valor else 0)
+
+def _toggle_status():
+    PIN_STATUS.value(0 if PIN_STATUS.value() else 1)
+
+def _set_led_esp(ligado):
+    if LED_ESP_ACTIVE_LOW:
+        PIN_LED_ESP.value(0 if ligado else 1)
+    else:
+        PIN_LED_ESP.value(1 if ligado else 0)
+
+def _toggle_led_esp():
+    PIN_LED_ESP.value(0 if PIN_LED_ESP.value() else 1)
+
+def buzzer_bip(duracao_ms=100):
+    PIN_BUZZER.value(1)
+    utime.sleep_ms(duracao_ms)
+    PIN_BUZZER.value(0)
+
+def sinalizar_erro(n=3):
+    for _ in range(n):
+        buzzer_bip(80)
+        utime.sleep_ms(120)
+
+def desligar_tudo():
+    _set_gate2(False)   # Q1 primeiro: corta a corrente
+    _set_rele(False)    # depois o rele, sem arco
+    _set_gate1(False)   # por ultimo o GND da bobina
+    PIN_BUZZER.value(0)
+    _set_status(False)
+    _set_led_esp(False)
+    PIN_LED_COUNT.value(0)
 
 # =============================================================================
 #  ENDERECOS DE REGISTRADORES DO SX1278
@@ -142,7 +170,7 @@ def _init_spi():
     for spi_id in SPI_ID_CANDIDATES:
         try:
             return SPI(spi_id,
-                       baudrate=1_000_000,
+                       baudrate=250_000,  # mais tolerante a jumper longo
                        polarity=0,
                        phase=0,
                        sck=Pin(SPI_SCK),
@@ -154,7 +182,11 @@ def _init_spi():
     raise RuntimeError("Falha ao iniciar SPI (ids {}): {}".format(SPI_ID_CANDIDATES, last_exc))
 
 
-spi = _init_spi()
+try:
+    spi = _init_spi()
+except Exception as exc:
+    print("[ERRO] SPI indisponivel: {}".format(exc))
+    spi = None
 
 lora_driver = None
 lora_backend = "native"
@@ -247,12 +279,15 @@ def _sx127x_read_payload():
 def lora_reset():
     # Pulso de reset por hardware conforme datasheet do SX1278 (minimo 100us)
     LORA_RESET.value(0)
-    utime.sleep_ms(10)
+    utime.sleep_ms(20)
     LORA_RESET.value(1)
-    utime.sleep_ms(10)
+    utime.sleep_ms(100)
 
 def lora_init(frequency=433_000_000):
     global lora_driver, lora_backend
+
+    if spi is None:
+        return False
 
     if SX127X_DRIVER_AVAILABLE:
         try:
@@ -289,6 +324,7 @@ def lora_init(frequency=433_000_000):
 
     # Verifica identidade do chip: SX1276/77/78/79 retornam 0x12
     version = _spi_read(REG_VERSION)
+    print("[BOOT] SX1278 REG_VERSION=0x{:02X} (esperado 0x12)".format(version))
     if version != 0x12:
         return False  # SPI com defeito ou modulo nao conectado
 
@@ -338,7 +374,15 @@ def lora_init(frequency=433_000_000):
 def lora_receive_mode():
     if lora_backend == "sx127x":
         return
+    _spi_write(REG_IRQ_FLAGS, 0xFF)
+    _spi_write(REG_FIFO_ADDR_PTR, 0x00)
     _spi_write(REG_OP_MODE, MODE_LORA | MODE_RX_CONT)
+
+def lora_ok():
+    try:
+        return (_spi_read(REG_OP_MODE) & 0x87) == (MODE_LORA | MODE_RX_CONT)
+    except Exception:
+        return False
 
 def lora_packet_available():
     if lora_backend == "sx127x":
@@ -368,6 +412,8 @@ def lora_read_packet():
 
     nb_bytes     = _spi_read(REG_RX_NB_BYTES)
     current_addr = _spi_read(REG_FIFO_RX_CURRENT)
+    if nb_bytes == 0:
+        return None  # radio resetou ou quadro vazio: spi.read(0) derrubava o loop
 
     _spi_write(REG_FIFO_ADDR_PTR, current_addr)
     raw = _spi_read_buf(REG_FIFO, nb_bytes)
@@ -398,7 +444,7 @@ def lora_send(message):
 
     _spi_write(REG_OP_MODE, MODE_LORA | MODE_TX)
 
-    timeout = utime.ticks_add(utime.ticks_ms(), 3000)
+    timeout = utime.ticks_add(utime.ticks_ms(), 300)
     while not (_spi_read(REG_IRQ_FLAGS) & IRQ_TX_DONE):
         if utime.ticks_diff(timeout, utime.ticks_ms()) <= 0:
             break
@@ -407,295 +453,475 @@ def lora_send(message):
     _spi_write(REG_IRQ_FLAGS, 0xFF)
     lora_receive_mode()
 
-# =============================================================================
-#  SINALIZACAO (LED E BUZZER)
-# =============================================================================
+# --- maquina de estados ---
+ESTADO_AGUARDANDO = "AGUARDANDO"
+ESTADO_CONTAGEM   = "CONTAGEM"
+ESTADO_IGNICAO    = "IGNICAO"
+ESTADO_COMPLETO   = "COMPLETO"
+ESTADO_BLOQUEADO  = "BLOQUEADO"
 
-def buzzer_bip(duracao_ms=100):
-    PIN_BUZZER.value(1)
-    utime.sleep_ms(duracao_ms)
-    PIN_BUZZER.value(0)
-
-def sinalizar_erro(n=3):
-    # Estado Erro: Amarelo OFF, Vermelho PISCA
-    PIN_LED_AMARELO.value(0)
-    for _ in range(n):
-        PIN_LED_VERMELHO.value(1)
-        buzzer_bip(150)
-        utime.sleep_ms(150)
-        PIN_LED_VERMELHO.value(0)
-        utime.sleep_ms(150)
-
-def desligar_tudo():
-    # Estado Desligado: Todos os atuadores e LEDs OFF
-    _set_rele(False)
-    PIN_BUZZER.value(0)
-    PIN_LED_VERMELHO.value(0)
-    PIN_LED_AMARELO.value(0)
-    _set_led_link(False)
-
-# =============================================================================
-#  MAQUINA DE ESTADOS - LOGICA PRINCIPAL
-# =============================================================================
-
-ESTADO_AGUARDANDO = "AGUARDANDO"  # Aguarda "ARM_CONFIRMED"
-ESTADO_CONTAGEM   = "CONTAGEM"   # Contagem regressiva de 5s
-ESTADO_IGNICAO    = "IGNICAO"    # Rele acionado por 2s
-ESTADO_COMPLETO   = "COMPLETO"   # Ciclo concluido
-
-TEMPO_CONTAGEM_MS   = 5000
-TEMPO_IGNICAO_MS    = 2000
-TIMEOUT_SINAL_MS    = 500
-TIMEOUT_LINK_LED_MS = 3000
-INTERVALO_PISCA_MS  = 250
+TEMPO_CONTAGEM_MS = 10000
+TEMPO_IGNICAO_MS  = 2000
+TIMEOUT_SINAL_MS  = 500
+TIMEOUT_LINK_MS   = 3000
+INTERVALO_PISCA_MS = 250
 INTERVALO_BUZZER_MS = 500
 INTERVALO_PING_BOOT_MS = 700
-INTERVALO_PISCA_LINK_MS = 500
+INTERVALO_PING_MS = 1300  # busca o link quando o comando some
+SILENCIO_PING_MS = 1500   # o comando manda PING a cada 1 s no IDLE
+INTERVALO_PISCA_STATUS_MS = 250  # igual ao LINK_BLINK_MS do comando
+TEMPO_POS_COMPLETO_MS = 3000
+TEMPO_GAP_REARME_MS = 1500
+INTERVALO_ACK_MS = 1000
+INTERVALO_DONE_MS = 450   # reserva quando nenhum ARM chega
+TEMPO_GUARDA_IGNICAO_MS = 2500
+TEMPO_RELE_FECHA_MS = 30  # contato do rele assenta antes de o Q1 conduzir
+BIP_FIM_MS = 120          # tres bipes curtos ao concluir, sem travar o radio
 
 MSG_ARM   = "ARM_CONFIRMED"
 MSG_ABORT = "ABORT"
 MSG_ACK   = "ACK"
 MSG_DONE  = "IGNITION_COMPLETE"
+MSG_PING  = "PING"
+MSG_PONG  = "PONG"
+MSG_STATUS = "STATUS:"
+
+DEBUG = False  # logs de cada quadro; deixe False em voo
+
+codec = protocolo_lora.Codec()
+fire_timer = None
+t_gate_on = None    # ticks_ms em que o Q1 foi ligado
+t_gate_off = None   # preenchido pelo timer de guarda, se ele cortar primeiro
+
+
+def _guarda_ignicao(_t):
+    global t_gate_off
+    t_gate_off = utime.ticks_ms()
+    desligar_tudo()
+
+
+def _log_gate(motivo):
+    """Imprime por quanto tempo o Q1 ficou ligado e o motivo do corte."""
+    global t_gate_on, t_gate_off
+    if t_gate_on is None:
+        return
+    fim = t_gate_off if t_gate_off is not None else utime.ticks_ms()
+    print("[IGNICAO] Q1 ligado por {} ms (alvo {} ms) - corte: {}".format(
+        utime.ticks_diff(fim, t_gate_on), TEMPO_IGNICAO_MS, motivo))
+    t_gate_on = None
+    t_gate_off = None
+
+
+def _debug(texto):
+    if DEBUG:
+        print(texto)
+
+
+def _enviar(body, ciclo=0):
+    lora_send(codec.encode(body, ciclo))
+
+
+def _status(estado, ciclo=0):
+    _enviar(MSG_STATUS + estado, ciclo)
+
+
+def _cancelar_timer_ignicao():
+    global fire_timer
+    if fire_timer is not None:
+        try:
+            fire_timer.deinit()
+        except Exception:
+            pass
+        fire_timer = None
+
+
+def _iniciar_timer_ignicao():
+    global fire_timer
+    _cancelar_timer_ignicao()
+    if Timer is None:
+        return
+    try:
+        fire_timer = Timer(0)
+        fire_timer.init(
+            period=TEMPO_GUARDA_IGNICAO_MS,
+            mode=Timer.ONE_SHOT,
+            callback=_guarda_ignicao,
+        )
+    except Exception as exc:
+        fire_timer = None
+        print("[WARN] Timer de seguranca indisponivel: {}".format(exc))
 
 def executar():
-    # --- SETUP -------------------------------------------------------------
-    print("[BOOT] Inicializando Estacao de Ignicao...")
-    desligar_tudo()  # Estado "Desligado" na tabela
+    global t_gate_on, t_gate_off
+    print("[BOOT] Estacao de ignicao")
+    desligar_tudo()
+    buzzer_bip(300)
 
-    print("[BOOT] Sinalizando energia...")
-    buzzer_bip(500)
+    utime.sleep_ms(500)  # deixa os 3,3 V do SX1278 estabilizarem antes de ler o chip
+    tentativas = 0
+    while not lora_init(433_000_000):
+        tentativas += 1
+        print("[ERRO] SX1278 nao detectado (tentativa {}).".format(tentativas))
+        sinalizar_erro(2)
+        utime.sleep_ms(2000)
 
-    print("[BOOT] Inicializando modulo LoRa SX1278...")
-    if not lora_init(frequency=433_000_000):
-        print("[ERRO] Modulo LoRa nao detectado! Verifique o cabeamento SPI.")
-        # Trava indicando estado de Erro (Amarelo OFF, Vermelho PISCA)
-        while True:
-            sinalizar_erro(5)
-            utime.sleep_ms(1000)
-
-    print("[BOOT] LoRa OK. Modo de recepcao ativo.")
     lora_receive_mode()
+    print("[BOOT] LoRa OK")
 
-    print("[BOOT] Chave geral ativa. Prosseguindo com auto-inicializacao.")
+    # handshake de boot
+    t_inicio = utime.ticks_ms()
+    t_ping = utime.ticks_add(t_inicio, -INTERVALO_PING_BOOT_MS)
+    t_pisca = t_inicio
+    led = False
+    conexao = False
+    rx_ok = 0
+    rx_rej = 0
 
-    # --- TESTE DE CONEXAO --------------------------------------------------
-    print("[TESTE] Iniciando handshake com a Base (PING/PONG)...")
-
-    t_inicio_teste = utime.ticks_ms()
-    t_ultimo_ping  = utime.ticks_add(t_inicio_teste, -INTERVALO_PING_BOOT_MS)
-    t_ultimo_pisca_link = t_inicio_teste
-    led_link_estado = False
-    _set_led_link(False)
-    conexao_ok     = False
-
-    while utime.ticks_diff(utime.ticks_ms(), t_inicio_teste) < 5000:
-        agora_teste = utime.ticks_ms()
-
-        if utime.ticks_diff(agora_teste, t_ultimo_pisca_link) >= INTERVALO_PISCA_LINK_MS:
-            t_ultimo_pisca_link = agora_teste
-            led_link_estado = not led_link_estado
-            _set_led_link(led_link_estado)
-
-        if utime.ticks_diff(agora_teste, t_ultimo_ping) >= INTERVALO_PING_BOOT_MS:
-            t_ultimo_ping = agora_teste
-            lora_send("PING")
-
+    while utime.ticks_diff(utime.ticks_ms(), t_inicio) < 5000:
+        agora = utime.ticks_ms()
+        if utime.ticks_diff(agora, t_pisca) >= INTERVALO_PISCA_STATUS_MS:
+            t_pisca = agora
+            led = not led
+            _set_status(led)
+            _toggle_led_esp()
+        if utime.ticks_diff(agora, t_ping) >= INTERVALO_PING_BOOT_MS:
+            t_ping = agora
+            _enviar(MSG_PING)
         if lora_packet_available():
-            msg = lora_read_packet()
-            if msg == "PING":
-                # Se a Base alcancou esta estacao, ja existe link de controle.
-                lora_send("PONG")
-                conexao_ok = True
-                print("[TESTE] PING recebido da Base, PONG enviado.")
-                break
-
-            if msg == "PONG":
-                conexao_ok = True
-                print("[TESTE] PONG recebido da Base.")
-                break
-
+            bruto = lora_read_packet()
+            decodificado = codec.decode(bruto) if bruto else None
+            if decodificado:
+                rx_ok += 1
+                msg, _ciclo = decodificado
+                if msg == MSG_PING:
+                    _enviar(MSG_PONG)
+                    conexao = True
+                    break
+                if msg == MSG_PONG:
+                    conexao = True
+                    break
+            else:
+                rx_rej += 1
         utime.sleep_ms(10)
 
-    if conexao_ok:
-        # Estado "Conectado": Amarelo ON, Vermelho OFF
-        PIN_LED_AMARELO.value(1)
-        _set_led_link(True)
-        led_link_estado = True
+    if conexao:
+        _set_status(True)
         buzzer_bip(200)
-        print("[OK] Conexao com a Base estabelecida.")
+        print("[OK] Link com o comando")
     else:
-        # Estado "Erro": Amarelo OFF, Vermelho PISCA
         sinalizar_erro(4)
-        print("[AVISO] Sem resposta da Base. Continuando sem confirmacao de link.")
+        print("[AVISO] Sem link no boot")
 
-    # --- VARIAVEIS DE ESTADO -----------------------------------------------
-    estado               = ESTADO_AGUARDANDO
-    t_inicio_contagem    = 0
-    t_ultimo_arm         = 0
-    t_ultimo_link        = utime.ticks_ms() if conexao_ok else None
-    t_inicio_ignicao     = 0
-    t_ultimo_pisca       = 0
-    t_ultimo_buz         = 0
-    led_vermelho_estado  = False
-    link_reportado_ok    = None
+    estado = ESTADO_AGUARDANDO
+    t_inicio_contagem = 0
+    t_ultimo_arm = 0
+    t_ultimo_link = utime.ticks_ms() if conexao else None
+    t_inicio_ignicao = 0
+    t_ultimo_pisca = 0
+    t_ultimo_buz = 0
+    t_ultimo_ack = 0
+    t_ultimo_status = utime.ticks_add(utime.ticks_ms(), -INTERVALO_ACK_MS)
+    status_ignicao_pendente = False
+    t_fim = 0
+    t_ultimo_done = 0
+    done_enviados = 0
+    led_vermelho = False
+    link_reportado = None
+    ciclo_atual = None
+    ciclo_bloqueado = None
+    t_ultimo_arm_bloqueado = 0
+    t_ultimo_lora_check = utime.ticks_ms()
+    t_ultimo_rx_log = utime.ticks_ms()
+    t_ultimo_ping = utime.ticks_ms()
 
-    print("[LOOP] Aguardando ARM_CONFIRMED...")
+    try:
+        wdt = WDT(timeout=8000)
+    except Exception:
+        wdt = None
 
-    # --- LOOP PRINCIPAL ----------------------------------------------------
-    while True:
-        agora = utime.ticks_ms()
+    _status(ESTADO_AGUARDANDO, 0)
 
-        mensagem_recebida = None
-        if lora_packet_available():
-            mensagem_recebida = lora_read_packet()
-            if mensagem_recebida:
-                t_ultimo_link = agora
-                print("[RX] '{}' | Estado: {}".format(mensagem_recebida, estado))
+    try:
+        while True:
+            agora = utime.ticks_ms()
+            msg = None
+            ciclo_msg = 0
 
-        if mensagem_recebida == "PING":
-            lora_send("PONG")
-            t_ultimo_link = agora
-            mensagem_recebida = None
+            # Busca o link so se o comando sumiu: ouvindo-o, a ignicao apenas
+            # responde. Nunca na contagem ou na queima, onde o ARM e o keepalive.
+            if (
+                estado not in (ESTADO_CONTAGEM, ESTADO_IGNICAO)
+                and (t_ultimo_link is None
+                     or utime.ticks_diff(agora, t_ultimo_link) > SILENCIO_PING_MS)
+                and utime.ticks_diff(agora, t_ultimo_ping) >= INTERVALO_PING_MS
+            ):
+                t_ultimo_ping = agora
+                _enviar(MSG_PING)
 
-        link_ok = (
-            t_ultimo_link is not None
-            and utime.ticks_diff(agora, t_ultimo_link) <= TIMEOUT_LINK_LED_MS
-        )
-        if link_ok != link_reportado_ok:
-            link_reportado_ok = link_ok
-            if link_ok:
-                print("[LINK] Conexao com a Base: OK")
-            else:
-                print("[LINK] Conexao com a Base: PERDIDA")
+            if lora_packet_available():
+                bruto = lora_read_packet()
+                decodificado = codec.decode(bruto) if bruto else None
+                if decodificado:
+                    rx_ok += 1
+                    msg, ciclo_msg = decodificado
+                    t_ultimo_link = agora
 
-        if link_ok:
-            _set_led_link(True)
-            led_link_estado = True
-        elif utime.ticks_diff(agora, t_ultimo_pisca_link) >= INTERVALO_PISCA_LINK_MS:
-            t_ultimo_pisca_link = agora
-            led_link_estado = not led_link_estado
-            _set_led_link(led_link_estado)
-
-        # ------------------------------------------------------------------
-        #  ESTADO: AGUARDANDO (Conectado)
-        # ------------------------------------------------------------------
-        if estado == ESTADO_AGUARDANDO:
-            PIN_LED_AMARELO.value(1)   # Amarelo ON
-            PIN_LED_VERMELHO.value(0)  # Vermelho OFF
-            PIN_BUZZER.value(0)
-
-            if mensagem_recebida == MSG_ARM:
-                lora_send(MSG_ACK)
-                print("[ARM] Sinal recebido! Iniciando contagem de 5s...")
-                t_inicio_contagem = agora
-                t_ultimo_arm      = agora
-                t_ultimo_pisca    = agora
-                t_ultimo_buz      = agora
-                estado = ESTADO_CONTAGEM
-
-        # ------------------------------------------------------------------
-        #  ESTADO: CONTAGEM REGRESSIVA (Ignição Iminente)
-        # ------------------------------------------------------------------
-        elif estado == ESTADO_CONTAGEM:
-            PIN_LED_AMARELO.value(1)  # Amarelo ON
-
-            if mensagem_recebida == MSG_ARM:
-                t_ultimo_arm = agora
-
-            sinal_perdido  = utime.ticks_diff(agora, t_ultimo_arm) > TIMEOUT_SINAL_MS
-            abort_recebido = (mensagem_recebida == MSG_ABORT)
-
-            if abort_recebido or sinal_perdido:
-                motivo = "ABORT recebido" if abort_recebido else "Sinal perdido (>500ms)"
-                print("[SEGURANCA] {}! Resetando contagem.".format(motivo))
-                desligar_tudo()
-                
-                # Entra no estado de Erro (Amarelo OFF, Vermelho PISCA)
-                sinalizar_erro(6)
-                
-                estado = ESTADO_AGUARDANDO
-                continue
-
-            # Pisca o LED Vermelho
-            if utime.ticks_diff(agora, t_ultimo_pisca) >= INTERVALO_PISCA_MS:
-                led_vermelho_estado = not led_vermelho_estado
-                PIN_LED_VERMELHO.value(led_vermelho_estado)
-                t_ultimo_pisca = agora
-
-            if utime.ticks_diff(agora, t_ultimo_buz) >= INTERVALO_BUZZER_MS:
-                _toggle_pin(PIN_BUZZER)
-                t_ultimo_buz = agora
-
-            decorrido = utime.ticks_diff(agora, t_inicio_contagem)
-            restante  = max(0, TEMPO_CONTAGEM_MS - decorrido)
-            if decorrido % 1000 < 50:
-                print("[CONTAGEM] {}s restantes...".format(restante // 1000 + 1))
-
-            if decorrido >= TEMPO_CONTAGEM_MS:
-                if lora_packet_available():
-                    msg_final = lora_read_packet()
-                    if msg_final == MSG_ABORT:
-                        print("[SEGURANCA] ABORT no instante final. Ignicao cancelada.")
+                    # ABORT tem prioridade absoluta: corta antes de qualquer
+                    # print, status ou bipe.
+                    if msg == MSG_ABORT:
+                        _cancelar_timer_ignicao()
                         desligar_tudo()
-                        sinalizar_erro(6)
-                        estado = ESTADO_AGUARDANDO
+                        _log_gate("ABORT recebido")
+                        if estado in (
+                            ESTADO_CONTAGEM,
+                            ESTADO_IGNICAO,
+                            ESTADO_COMPLETO,
+                        ):
+                            _status(MSG_ABORT, ciclo_atual or 0)
+                            ciclo_bloqueado = ciclo_atual
+                            ciclo_atual = None
+                            t_ultimo_arm_bloqueado = t_ultimo_arm
+                            estado = ESTADO_BLOQUEADO
+                        print("[SEGURANCA] ABORT recebido")
                         continue
 
-                if utime.ticks_diff(agora, t_ultimo_arm) > TIMEOUT_SINAL_MS:
-                    print("[SEGURANCA] Sinal perdido no instante final. Ignicao cancelada.")
+                    _debug("[RX] {} | ciclo {} | {}".format(msg, ciclo_msg, estado))
+                else:
+                    rx_rej += 1
+                    _debug("[RX] quadro ignorado")
+
+            # A ignicao so transmite logo depois de ouvir o comando: o canal e
+            # half-duplex e envios por conta propria colidem com ARM e PING.
+            if msg == MSG_PING:
+                if estado == ESTADO_BLOQUEADO:
+                    _status(ESTADO_BLOQUEADO, ciclo_bloqueado or 0)
+                else:
+                    _enviar(MSG_PONG)
+                t_ultimo_link = agora
+                msg = None
+
+            # Todo ARM valido renova o prazo, inclusive durante a ignicao.
+            if msg == MSG_ARM:
+                t_ultimo_arm = agora
+
+            link_ok = (
+                t_ultimo_link is not None
+                and utime.ticks_diff(agora, t_ultimo_link) <= TIMEOUT_LINK_MS
+            )
+            if link_ok != link_reportado:
+                link_reportado = link_ok
+                print("[LINK] {}".format("OK" if link_ok else "PERDIDO"))
+
+            if link_ok:
+                _set_status(True)
+                _set_led_esp(True)
+            elif utime.ticks_diff(agora, t_ultimo_pisca) >= INTERVALO_PISCA_STATUS_MS:
+                t_ultimo_pisca = agora
+                _toggle_status()
+                _toggle_led_esp()
+
+            # Recupera o radio se ele resetou para FSK. Somente em estados
+            # seguros, onde um reset do SX1278 nao atrapalha a sequencia.
+            if estado in (ESTADO_AGUARDANDO, ESTADO_BLOQUEADO):
+                if utime.ticks_diff(agora, t_ultimo_lora_check) >= 2000:
+                    t_ultimo_lora_check = agora
+                    if not lora_ok():
+                        print("[LORA] OP_MODE=0x{:02X} invalido; reinicializando.".format(_spi_read(REG_OP_MODE)))
+                        try:
+                            if lora_init(433_000_000):
+                                lora_receive_mode()
+                            else:
+                                print("[LORA] Reinit falhou.")
+                        except Exception as exc:
+                            print("[LORA] Reinit erro: {}".format(exc))
+
+            if estado == ESTADO_AGUARDANDO:
+                PIN_LED_COUNT.value(0)
+                PIN_BUZZER.value(0)
+
+                if msg == MSG_ARM and ciclo_msg > 0 and ciclo_msg != ciclo_bloqueado:
+                    # So o ACK: um segundo quadro em seguida cobriria o proximo ARM.
+                    _enviar(MSG_ACK, ciclo_msg)
+                    print("[ARM] Contagem de 10 s (ciclo {})".format(ciclo_msg))
+                    _set_gate1(True)
+                    t_inicio_contagem = agora
+                    t_ultimo_arm = agora
+                    t_ultimo_pisca = agora
+                    t_ultimo_buz = agora
+                    t_ultimo_ack = agora
+                    ciclo_atual = ciclo_msg
+                    ciclo_bloqueado = None
+                    estado = ESTADO_CONTAGEM
+
+            elif estado == ESTADO_CONTAGEM:
+                abortar = msg == MSG_ABORT
+                ciclo_novo = msg == MSG_ARM and ciclo_msg != ciclo_atual
+                sinal_perdido = utime.ticks_diff(agora, t_ultimo_arm) > TIMEOUT_SINAL_MS
+
+                if abortar or ciclo_novo or sinal_perdido:
+                    if abortar:
+                        motivo = "ABORT"
+                    elif ciclo_novo:
+                        motivo = "ciclo novo"
+                    else:
+                        motivo = "sinal perdido"
                     desligar_tudo()
+                    print("[SEGURANCA] {} durante a contagem".format(motivo))
+                    _status(MSG_ABORT, ciclo_atual or 0)
                     sinalizar_erro(6)
-                    estado = ESTADO_AGUARDANDO
+                    ciclo_bloqueado = ciclo_atual
+                    ciclo_atual = None
+                    t_ultimo_arm_bloqueado = t_ultimo_arm
+                    estado = ESTADO_BLOQUEADO
                     continue
 
-                print("[IGNICAO] Contagem completa! Acionando rele...")
+                if (
+                    msg == MSG_ARM
+                    and utime.ticks_diff(agora, t_ultimo_ack) >= INTERVALO_ACK_MS
+                ):
+                    _enviar(MSG_ACK, ciclo_atual)
+                    t_ultimo_ack = agora
+
+                if utime.ticks_diff(agora, t_ultimo_pisca) >= INTERVALO_PISCA_MS:
+                    led_vermelho = not led_vermelho
+                    PIN_LED_COUNT.value(1 if led_vermelho else 0)
+                    t_ultimo_pisca = agora
+
+                if utime.ticks_diff(agora, t_ultimo_buz) >= INTERVALO_BUZZER_MS:
+                    PIN_BUZZER.value(0 if PIN_BUZZER.value() else 1)
+                    t_ultimo_buz = agora
+
+                decorrido = utime.ticks_diff(agora, t_inicio_contagem)
+                if decorrido >= TEMPO_CONTAGEM_MS:
+                    if utime.ticks_diff(agora, t_ultimo_arm) > TIMEOUT_SINAL_MS:
+                        desligar_tudo()
+                        print("[SEGURANCA] sinal perdido no fim da contagem")
+                        _status(MSG_ABORT, ciclo_atual or 0)
+                        sinalizar_erro(6)
+                        ciclo_bloqueado = ciclo_atual
+                        ciclo_atual = None
+                        t_ultimo_arm_bloqueado = t_ultimo_arm
+                        estado = ESTADO_BLOQUEADO
+                        continue
+
+                    PIN_BUZZER.value(0)
+                    PIN_LED_COUNT.value(1)
+                    _iniciar_timer_ignicao()
+                    _set_rele(True)
+                    utime.sleep_ms(TEMPO_RELE_FECHA_MS)
+                    _set_gate2(True)
+                    t_gate_on = utime.ticks_ms()
+                    t_gate_off = None
+                    print("[IGNICAO] Rele e Q1 acionados")
+                    t_inicio_ignicao = utime.ticks_ms()
+                    status_ignicao_pendente = True
+                    estado = ESTADO_IGNICAO
+
+            elif estado == ESTADO_IGNICAO:
+                abortar = msg == MSG_ABORT
+                ciclo_novo = msg == MSG_ARM and ciclo_msg != ciclo_atual
+                sinal_perdido = utime.ticks_diff(agora, t_ultimo_arm) > TIMEOUT_SINAL_MS
+
+                if abortar or ciclo_novo or sinal_perdido:
+                    if abortar:
+                        motivo = "ABORT"
+                    elif ciclo_novo:
+                        motivo = "ciclo novo"
+                    else:
+                        motivo = "sinal perdido"
+                    _cancelar_timer_ignicao()
+                    desligar_tudo()
+                    _log_gate(motivo)
+                    print("[SEGURANCA] {} durante a ignicao".format(motivo))
+                    _status(MSG_ABORT, ciclo_atual or 0)
+                    sinalizar_erro(4)
+                    ciclo_bloqueado = ciclo_atual
+                    ciclo_atual = None
+                    t_ultimo_arm_bloqueado = t_ultimo_arm
+                    estado = ESTADO_BLOQUEADO
+                    continue
+
+                # Um unico STATUS, no comeco da queima e logo apos um ARM. Sem
+                # ACK aqui: o envio bloqueia e esticaria a janela de 2 s.
+                if status_ignicao_pendente and msg == MSG_ARM:
+                    status_ignicao_pendente = False
+                    _status(ESTADO_IGNICAO, ciclo_atual)
+
+                if utime.ticks_diff(agora, t_inicio_ignicao) >= TEMPO_IGNICAO_MS:
+                    _cancelar_timer_ignicao()
+                    _set_gate2(False)
+                    _set_rele(False)
+                    _set_gate1(False)
+                    _log_gate("fim normal")
+                    print("[OK] Ignicao concluida")
+                    t_fim = utime.ticks_ms()
+                    t_ultimo_done = t_fim
+                    done_enviados = 0
+                    estado = ESTADO_COMPLETO
+
+            elif estado == ESTADO_COMPLETO:
+                PIN_LED_COUNT.value(0)
+                decorrido = utime.ticks_diff(agora, t_fim)
+                bip = decorrido < 6 * BIP_FIM_MS and (decorrido // BIP_FIM_MS) % 2 == 0
+                PIN_BUZZER.value(1 if bip else 0)
+
+                # DONE responde a cada ARM; a reserva cobre ARM perdido.
+                respondendo = msg == MSG_ARM and ciclo_msg == ciclo_atual
+                reserva = (
+                    done_enviados < 5
+                    and utime.ticks_diff(agora, t_ultimo_done) >= INTERVALO_DONE_MS
+                )
+                if respondendo or reserva:
+                    _enviar(MSG_DONE, ciclo_atual or 0)
+                    if not respondendo:
+                        done_enviados += 1
+                    t_ultimo_done = agora
+
+                if utime.ticks_diff(agora, t_fim) >= TEMPO_POS_COMPLETO_MS:
+                    _cancelar_timer_ignicao()
+                    desligar_tudo()
+                    _status(ESTADO_BLOQUEADO, ciclo_atual or 0)
+                    ciclo_bloqueado = ciclo_atual
+                    t_ultimo_arm_bloqueado = t_ultimo_arm
+                    ciclo_atual = None
+                    estado = ESTADO_BLOQUEADO
+
+            elif estado == ESTADO_BLOQUEADO:
+                PIN_LED_COUNT.value(0)
                 PIN_BUZZER.value(0)
-                
-                # Ignição Ativa: Amarelo ON, Vermelho ON
-                PIN_LED_VERMELHO.value(1)
-                PIN_LED_AMARELO.value(1)
-                
-                _set_rele(True)
-                t_inicio_ignicao = agora
-                estado = ESTADO_IGNICAO
 
-        # ------------------------------------------------------------------
-        #  ESTADO: IGNICAO (Ignição Ativa)
-        # ------------------------------------------------------------------
-        elif estado == ESTADO_IGNICAO:
-            decorrido_ignicao = utime.ticks_diff(agora, t_inicio_ignicao)
+                if msg == MSG_ARM and ciclo_msg > 0:
+                    if ciclo_msg == ciclo_bloqueado:
+                        t_ultimo_arm_bloqueado = agora
+                        if utime.ticks_diff(agora, t_ultimo_status) >= INTERVALO_ACK_MS:
+                            _status(ESTADO_BLOQUEADO, ciclo_bloqueado)
+                            t_ultimo_status = agora
+                    elif (
+                        utime.ticks_diff(agora, t_ultimo_arm_bloqueado)
+                        >= TEMPO_GAP_REARME_MS
+                    ):
+                        print("[ARM] Novo ciclo {} aceito".format(ciclo_msg))
+                        ciclo_bloqueado = None
+                        ciclo_atual = None
+                        estado = ESTADO_AGUARDANDO
+                    else:
+                        print(
+                            "[ARM] Ciclo {} aguardando gap de rearme".format(ciclo_msg)
+                        )
 
-            if decorrido_ignicao >= TEMPO_IGNICAO_MS:
-                _set_rele(False)
-                print("[IGNICAO] Rele desligado. Enviando telemetria...")
+            if DEBUG and utime.ticks_diff(agora, t_ultimo_rx_log) >= 5000:
+                t_ultimo_rx_log = agora
+                print("[RX] ok={} rej={}".format(rx_ok, rx_rej))
 
-                lora_send(MSG_DONE)
-                print("[TX] '{}' enviado para a Base.".format(MSG_DONE))
+            if wdt:
+                wdt.feed()
+            utime.sleep_ms(5)
 
-                for _ in range(5):
-                    _toggle_pin(PIN_LED_VERMELHO)
-                    buzzer_bip(80)
-                    utime.sleep_ms(80)
-                PIN_LED_VERMELHO.value(0)
+    except Exception as exc:
+        print("[ERRO] Falha na ignicao: {}".format(exc))
+    finally:
+        _cancelar_timer_ignicao()
+        desligar_tudo()
 
-                estado = ESTADO_COMPLETO
-                print("[OK] Sequencia de ignicao concluida.")
-
-        # ------------------------------------------------------------------
-        #  ESTADO: COMPLETO
-        # ------------------------------------------------------------------
-        elif estado == ESTADO_COMPLETO:
-            _set_rele(False)
-            utime.sleep_ms(3000)
-            desligar_tudo()  # Volta pro estado Desligado antes de resetar
-            estado = ESTADO_AGUARDANDO
-            print("[RESET] Sistema pronto para nova sequencia.")
-
-        utime.sleep_ms(5)
-
-
-# =============================================================================
-#  PONTO DE ENTRADA
-# =============================================================================
 if __name__ == "__main__":
     executar()

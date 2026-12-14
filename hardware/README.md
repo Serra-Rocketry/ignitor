@@ -1,138 +1,123 @@
-# Hardware - Serra Rocketry Ignitor
+# Hardware
 
-## Arquitetura
+Uma PCB, duas montagens. A placa é a mesma para baratear a fabricação; mudam
+os componentes montados e o firmware.
 
-O sistema possui duas estacoes independentes conectadas por LoRa 433 MHz:
+| Item | Comando | Ignição |
+| --- | --- | --- |
+| MCU | ESP32 DevKit V1, 30 pinos | ESP32 DevKit V1, 30 pinos |
+| LoRa | SX1278 433 MHz | SX1278 433 MHz |
+| Botão J2/J3 | sim | não |
+| LED do botão J4/J5 | sim | não |
+| OLED J11 | sim | não |
+| Relé J7/J8 | não | sim |
+| Q1/Q2 e J12 (SMD) / J9 (PTH) | não | sim |
+| LEDs D3/D4 | sim | sim |
+| Buzzer J10 + Q4 | sim | sim |
 
-- Estacao de Comando: operada pelo usuario em area segura.
-- Estacao de Ignicao: fica proxima ao foguete e aciona o ignitor.
-
-## Lista de Componentes (BOM)
-
-| Item | Qtd | Aplicacao | Observacao |
-| --- | --- | --- | --- |
-| Raspberry Pi Pico | 1 | Estacao de Comando | MCU RP2040 |
-| ESP32 NodeMCU-32S | 1 | Estacao de Ignicao (SMD) | MCU principal de ignicao |
-| Modulo LoRa SX1278 433 MHz | 2 | Comando e Ignicao | Um por estacao |
-| Antena LoRa 433 MHz | 2 | Comando e Ignicao | Obrigatoria antes de energizar |
-| LED amarelo 5 mm | 2 | Status de link | Com resistor |
-| LED vermelho 5 mm | 2 | Status de ignicao | Com resistor |
-| Buzzer ativo | 2 | Feedback sonoro | Um por estacao |
-| Botao de ignicao momentaneo | 1 | Comando | Segurar por 5 s |
-| Rele ou MOSFET | 1 | Ignicao | Saida para ignitor |
-| TP4056 com protecao | 2 | Carga de bateria | Um por estacao |
-| Bateria (Li-ion/LiPo) | 2 | Alimentacao | Definir capacidade |
-| Resistores 220 ohms | 4 | LEDs | Dois por estacao |
+A SMD mede 78,8 × 57,3 mm. A PTH mede 75 × 80 mm e tem quatro furos M3.
 
 ## Pinagem
 
-### Estacao de Comando - Raspberry Pi Pico
+| Função | GPIO | Comando | Ignição |
+| --- | ---: | --- | --- |
+| LoRa SCK | 18 | sim | sim |
+| LoRa MISO | 19 | sim | sim |
+| LoRa MOSI | 23 | sim | sim |
+| LoRa NSS | 4 | sim | sim |
+| LoRa RESET | 16 | sim | sim |
+| LoRa DIO0 | 17 | sim | sim |
+| LED STATUS | 25 | sim | sim |
+| LED vermelho / contagem | 12 | sim | sim |
+| LED do botão | 26 | sim | não |
+| Botão | 27 | sim | não |
+| Buzzer | 14 | sim | sim |
+| OLED SDA | 21 | sim | não |
+| OLED SCL | 22 | sim | não |
+| Relé IN | 32 | não | sim |
+| GATE_1 (Q2) | 13 | não | sim |
+| GATE_2 (Q1) | 33 | não | sim |
 
-| Pino | Funcao |
+O OLED usa I2C a 100 kHz. O módulo precisa ter os pull-ups da placa dele; a PCB
+não tem pull-ups externos.
+
+## Conectores
+
+| Ref | Uso |
 | --- | --- |
-| GP0 | LoRa MISO |
-| GP1 | LoRa CS (NSS) |
-| GP2 | LoRa SCK |
-| GP3 | LoRa MOSI |
-| GP4 | LoRa RESET |
-| GP15 | LoRa DIO0 |
-| GP11 | LED amarelo |
-| GP12 | LED vermelho |
-| GP13 | Botao de ignicao |
-| GP19 | Buzzer |
-| GP25 | LED onboard (link) |
+| J1 | entrada 5 V |
+| J2/J3 | botão de comando (COM/NO) |
+| J4/J5 | LED do botão |
+| J7 | módulo relé (5 V, IN, GND chaveado) |
+| J8 | ARM/RBF: fecha os pinos 1–3 e liga o VCC da bobina |
+| J10 | buzzer |
+| J11 | OLED I2C |
+| J12 (SMD) / J9 (PTH) | dreno e source do Q1 (laço de ignição) |
 
-> O buzzer toca uma melodia via PWM ao final de um ciclo de ignicao bem-sucedido.
+## Laço de disparo
 
-### Estacao de Ignicao - ESP32 NodeMCU-32S (placa SMD rev 2.2)
+```text
+BAT+ ── relé COM/NO ── ignitor ── J12.2 / J9.2 (dreno Q1)
+Q1 source (J12.1 / J9.1) ───────── BAT− / GND
+```
 
-Pinagem da `pcbignicao_smd` (footprint DIP-38):
+O Q1 é uma chave de baixo lado. O contato do relé e o Q1 ficam em série. A ordem
+é: fecha o relé, depois liga o Q1; no fim, desliga o Q1 e só então abre o relé.
+O firmware já faz nessa ordem.
 
-| Pino | Funcao | Pino | Funcao |
-| --- | --- | --- | --- |
-| GPIO18 | LoRa SCK | GPIO27 | LED do botao (LED_BTN_K) |
-| GPIO19 | LoRa MISO | GPIO14 | Buzzer |
-| GPIO23 | LoRa MOSI | GPIO13 | Botao (BTN) |
-| GPIO5 | LoRa CS (NSS) | GPIO34 / 35 | CONT_A / CONT_B (so entrada) |
-| GPIO17 | LoRa RESET | GPIO32 | RELE_ARM (rele ativo em baixo) |
-| GPIO16 | LoRa DIO0 | GPIO21 / 22 | SDA / SCL (OLED) |
-| GPIO25 / 26 | LED_Y / LED_R | GPIO4, 2, 15, 0, 12, 33 | EXP1..EXP6 |
-| GPIO2 | LED interno de link | 5V / 3V3 | VSYS / 3,3 V |
+Não ligue o ignitor entre J12.1 e J12.2: a carga fica em paralelo com o Q1.
+Não inverta dreno e source: o diodo de corpo do IRLZ44N conduz e a carga dispara
+mesmo com `GATE_2` em zero.
 
-> Cuidado: EXP3..EXP5 (GPIO15, GPIO0, GPIO12) sao pinos de strapping — nao
-> podem ser puxados para o nivel errado durante o reset.
+A fonte do laço é 2S (6,0 a 8,4 V). O J12/J9 é um borne de 3,5 mm; para 8 A de
+pulso, use fio curto e grosso.
 
-### Estacao de Ignicao - Raspberry Pi Pico (variante THT rev 1.3)
+## Alimentação
 
-| Pino | Funcao |
-| --- | --- |
-| GP0 | LoRa MISO |
-| GP1 | LoRa CS (NSS) |
-| GP2 | LoRa SCK |
-| GP3 | LoRa MOSI |
-| GP4 | LoRa RESET |
-| GP6 / GP7 | SDA / SCL (OLED) |
-| GP8 / GP9 | CONT_A / CONT_B (continuidade) |
-| GP11 | LED amarelo |
-| GP12 | LED vermelho |
-| GP16 | LED do botao (LED_BTN_K) |
-| GP19 | Buzzer |
-| GP21 | LoRa DIO0 |
-| GP26 | Rele/MOSFET (ignitor) |
-| GP25 | LED onboard (link) |
+```text
+bateria 1S ── TP4056 ── boost 5 V ── J1
+                                     ├── módulo relé (J7/J8)
+                                     ├── buzzer (J10)
+                                     └── ESP32 VIN ── regulador 3V3 ── LoRa/OLED/LEDs
+```
 
-## Sequencia de Operacao
+O TP4056 é só carregador; o 5 V vem do boost (ou de um buck, se a bateria for
+2S). A placa não tem proteção de polaridade nem fusível. Confira a polaridade
+antes de energizar.
 
-1. Comando envia `ARM_CONFIRMED` enquanto o botao e mantido.
-2. Ignicao confirma com `ACK` e inicia contagem de 5 s.
-3. Se houver `ABORT` ou perda de sinal > 500 ms, ciclo e cancelado.
-4. Ao final da contagem, saida de ignicao ativa por 2 s.
-5. Ignicao envia `IGNITION_COMPLETE`.
+## Componentes principais
 
-## Seguranca
+| Ref | Valor | Uso |
+| --- | --- | --- |
+| Q1 | IRLZ44N | chave de saída do ignitor |
+| Q2 | S8050 | liga o GND da bobina do relé |
+| Q4/Q3 | BC337 | driver do buzzer |
+| D1 | SS34 (SMD) / 1N5818 (PTH) | diodo série da entrada |
+| R2/R5 | 10 k | pull-down do gate/base |
+| R4/R6 | 220 Ω | gate/base |
+| R3 | 470 Ω | base do BC337 |
+| R1/R7/R8 | 220 Ω | LEDs |
 
-- Sempre conectar antena LoRa antes de energizar.
-- Usar botao momentaneo (sem trava).
-- Testar com carga dummy antes de ignitor real.
-- Manter distancia minima de 10 m em testes operacionais.
+## Diagramas de montagem
 
-## Galeria (Tamanho Padronizado)
+Diagramas de protoboard feitos para novos membros. Abra o `.fzz` no Fritzing e
+use a aba **Protoboard**:
 
-Todas as imagens abaixo usam largura padrao de 320 px para manter consistencia visual no documento.
+- [Comando](images/schematics/estacao-comando_bb.png) ·
+  `hardware/fritzing/ESTACAO DE COMANDO.fzz`
+- [Ignição](images/schematics/estacao-ignicao_bb.png) ·
+  `hardware/fritzing/ESTACAO DE IGNICAO.fzz`
 
-<!-- markdownlint-disable MD033 -->
+As parts usadas e as versões antigas (Pico) ficam em `fritzing/parts/` e
+`fritzing/legado/`. O esquemático elétrico oficial é o do KiCad.
 
-### Raspberry Pi Pico (Comando)
+## Antes de energizar
 
-<img src="./images/pipico.png" width="320" alt="Raspberry Pi Pico" />
+- Antena LoRa conectada.
+- Carga dummy no lugar do ignitor.
+- J8 aberto na ignição.
+- Botão solto no comando.
+- Fonte limitada ou fusível no laço.
 
-### Modulo LoRa SX1278
-
-<img src="./images/lora.png" width="320" alt="Modulo LoRa SX1278" />
-
-### Botao de Energia
-
-<img src="./images/power-button.avif" width="320" alt="Botao de energia" />
-
-### Botao de Ignicao
-
-<img src="./images/ignition-button.png" width="320" alt="Botao de ignicao" />
-
-### Esquematico - Estacao de Comando
-
-<img src="./images/schematics/estacao-comando_bb.png" width="320" alt="Esquematico da estacao de comando" />
-
-### Esquematico - Estacao de Ignicao
-
-<img src="./images/schematics/estacao-ignicao_bb.png" width="320" alt="Esquematico da estacao de ignicao" />
-
-<!-- markdownlint-enable MD033 -->
-
-## Pastas de Hardware
-
-- [3d_models](./3d_models): modelos 3D dos cases.
-- [fritzing](./fritzing): arquivos de esquematico/layout.
-- [gerbers](./gerbers): arquivos de fabricacao PCB.
-- [images](./images): imagens e esquemas.
-- [kicad](./kicad): projetos KiCad (comando, ignicao THT/SMD e bibliotecas).
-- [tools](./tools): scripts de automacao KiCad (organizacao, roteamento, fabricacao e DRC).
+O estado atual das placas e os números de DRC ficam em
+[`docs/ESTADO_DO_PROJETO.md`](../docs/ESTADO_DO_PROJETO.md).
