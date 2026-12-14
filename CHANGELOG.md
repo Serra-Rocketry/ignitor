@@ -2,6 +2,20 @@
 
 Baseado em [Keep a Changelog](https://keepachangelog.com) e [Versionamento Semântico](https://semver.org).
 
+## [Não lançado] - 2026-12-09
+
+### Corrigido
+- Link caindo e Q1 sem disparar: a ignição passou a transmitir logo depois de
+  ouvir o comando, sem colidir com `ARM_CONFIRMED` e `PING`.
+- SX1278 que reinicia por queda de tensão é reinicializado nas duas estações.
+- Atualização do OLED não atrasa mais o `ARM_CONFIRMED`.
+- Primeiro disparo após reiniciar o comando não é mais recusado: o número de
+  ciclo começa em valor aleatório.
+- Contato do relé assenta por 30 ms antes de o Q1 conduzir.
+
+### Adicionado
+- `test/test_simulacao.py`: as duas estações rodando no PC com rádio simulado.
+
 ## [Não lançado] - 2026-11-06
 
 ### Adicionado

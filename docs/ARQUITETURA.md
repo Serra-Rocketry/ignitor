@@ -53,16 +53,21 @@ IG1|<epoch>|<seq>|<ciclo>|<BODY>
 3. A ignição responde `ACK` e começa a contagem de 10 s.
 4. Se o `ARM_CONFIRMED` sumir por mais de 500 ms, ou chegar `ABORT`, a ignição
    desliga tudo e vai para `BLOQUEADO`.
-5. No fim, a ignição fecha o relé e liga o Q1 por 2 s.
+5. No fim, a ignição fecha o relé, espera 30 ms e liga o Q1 por 2 s.
 6. A ignição manda `IGNITION_COMPLETE`; o comando mostra o resultado no OLED,
    toca o tema do Mario e espera um novo ciclo.
 7. Soltar o botão a qualquer momento, inclusive durante a queima, manda `ABORT`.
 
 Ao energizar, o comando toca o tema do **Zelda**; enquanto o botão está
 pressionado, dá um bip curto por segundo; no fim da queima, o tema do
-**Mario**. A ignição também manda `STATUS:AGUARDANDO`, `STATUS:CONTAGEM`,
-`STATUS:IGNICAO`, `STATUS:COMPLETO`, `STATUS:ABORT` e `STATUS:BLOQUEADO`.
-O comando usa o último status para atualizar o OLED.
+**Mario**. A ignição também manda `STATUS:AGUARDANDO`, `STATUS:IGNICAO`,
+`STATUS:ABORT` e `STATUS:BLOQUEADO`. O comando usa o último status para
+atualizar o OLED.
+
+O rádio é half-duplex: depois do boot, a ignição transmite logo após ouvir o
+comando. Bloqueada, ela responde ao `PING` com `STATUS:BLOQUEADO` em vez de
+`PONG`. As duas estações reinicializam o SX1278 se ele sair do modo de
+recepção. Se ficar 1,5 s sem ouvir o comando, a ignição volta a mandar `PING`.
 
 ## Laço de disparo
 
