@@ -637,7 +637,7 @@
       "netlist": "",
       "plot": "",
       "specctra_dsn": "",
-      "step": "",
+      "step": "../../../../../../../Downloads/ignicao_ddpth.step",
       "vrml": ""
     },
     "page_layout_descr_file": ""

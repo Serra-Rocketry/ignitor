@@ -54,6 +54,7 @@ _restore_backup_*/
 
 # KiCad: banco local e intermediarios de roteamento/fabricacao
 **/jlcpcb/project.db
+ibom.html
 **/smd_fr/
 *.dsn
 *.ses
