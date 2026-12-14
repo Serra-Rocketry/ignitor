@@ -13,6 +13,7 @@ Pinos:
 
 from machine import Pin, SPI, I2C, WDT, PWM
 import utime
+import os
 import sys
 import protocolo_lora
 
@@ -703,8 +704,11 @@ class CommandStation:
         self._last_link_blink_ms = 0
         self._last_status_log_ms = 0
         self._need_release = True
-        self._ciclo = 0
+        # Aleatorio: apos um reboot, nao repete o ciclo que a ignicao bloqueou.
+        self._ciclo = int.from_bytes(os.urandom(2), "big")
         self._ultimo_ciclo_confirmado = 0
+        self._enviou_arm = False
+        self._last_linhas = None
         self.codec = protocolo_lora.Codec()
         self.ign_status = "AGUARDANDO"
         self.last_msg = ""
@@ -970,7 +974,7 @@ class CommandStation:
         )
 
     def _enter_transmitting(self):
-        self._last_tx_ms = 0
+        # _last_tx_ms fica como esta: a cadencia do ARM continua sem falha.
         self.led_red.value(1 if self._ack_received else 0)
         self.led_yellow.value(1)
         self.musica.parar()
@@ -1082,6 +1086,7 @@ class CommandStation:
                 self._ack_received = True
                 self.led_red.value(1)
                 self.last_msg = "ACK"
+                self.ign_status = "CONTAGEM"
                 print("[CMD] ACK recebido da base de ignicao.")
         elif incoming == MSG_DONE:
             if ciclo_in == self._ciclo:
@@ -1099,6 +1104,7 @@ class CommandStation:
         if utime.ticks_diff(now, self._last_tx_ms) >= RETRANSMIT_MS:
             self._last_tx_ms = now
             self._send(MSG_ARM, self._ciclo)
+            self._enviou_arm = True
 
         self._link_ok = self._link_ok_now(now)
         if not self._link_ok:
@@ -1138,6 +1144,7 @@ class CommandStation:
                 self._ack_received = True
                 self.led_red.value(1)
                 self.last_msg = "ACK"
+                self.ign_status = "CONTAGEM"
                 print("[CMD] ACK recebido da base de ignicao.")
         elif incoming == MSG_DONE:
             if ciclo_in == self._ciclo:
@@ -1155,6 +1162,7 @@ class CommandStation:
         if utime.ticks_diff(now, self._last_tx_ms) >= RETRANSMIT_MS:
             self._last_tx_ms = now
             self._send(MSG_ARM, self._ciclo)
+            self._enviou_arm = True
 
         self._link_ok = self._link_ok_now(now)
         if not self._link_ok:
@@ -1183,6 +1191,10 @@ class CommandStation:
     def _update_display(self):
         now = utime.ticks_ms()
         if utime.ticks_diff(now, self._last_display_ms) < 500:
+            return
+        # Desenhar leva ~100 ms. Armando, so logo apos um ARM, para o proximo
+        # sair no horario.
+        if self.state in (State.ARMING, State.TRANSMITTING) and not self._enviou_arm:
             return
         self._last_display_ms = now
 
@@ -1217,7 +1229,9 @@ class CommandStation:
             "MSG  " + (self.last_msg or "-"),
             "CIC  " + str(self._ciclo),
         ])
-        oled_show(linhas)
+        if linhas != self._last_linhas:
+            self._last_linhas = linhas
+            oled_show(linhas)
 
     # ─────────────────────────────────────────
     #  LOOP PRINCIPAL
@@ -1231,6 +1245,7 @@ class CommandStation:
         self.musica.tocar(SEQUENCIA_ZELDA)
 
         while True:
+            self._enviou_arm = False
             if self.state == State.IDLE:
                 self._handle_idle()
             elif self.state == State.ARMING:

@@ -467,13 +467,16 @@ TIMEOUT_LINK_MS   = 3000
 INTERVALO_PISCA_MS = 250
 INTERVALO_BUZZER_MS = 500
 INTERVALO_PING_BOOT_MS = 700
-INTERVALO_PING_MS = 1300  # busca PING/PONG continua (fora de fase com o comando)
+INTERVALO_PING_MS = 1300  # busca o link quando o comando some
+SILENCIO_PING_MS = 1500   # o comando manda PING a cada 1 s no IDLE
 INTERVALO_PISCA_STATUS_MS = 250  # igual ao LINK_BLINK_MS do comando
 TEMPO_POS_COMPLETO_MS = 3000
 TEMPO_GAP_REARME_MS = 1500
 INTERVALO_ACK_MS = 1000
-INTERVALO_DONE_MS = 300
+INTERVALO_DONE_MS = 450   # reserva quando nenhum ARM chega
 TEMPO_GUARDA_IGNICAO_MS = 2500
+TEMPO_RELE_FECHA_MS = 30  # contato do rele assenta antes de o Q1 conduzir
+BIP_FIM_MS = 120          # tres bipes curtos ao concluir, sem travar o radio
 
 MSG_ARM   = "ARM_CONFIRMED"
 MSG_ABORT = "ABORT"
@@ -617,7 +620,8 @@ def executar():
     t_ultimo_pisca = 0
     t_ultimo_buz = 0
     t_ultimo_ack = 0
-    t_ultimo_status = 0
+    t_ultimo_status = utime.ticks_add(utime.ticks_ms(), -INTERVALO_ACK_MS)
+    status_ignicao_pendente = False
     t_fim = 0
     t_ultimo_done = 0
     done_enviados = 0
@@ -643,11 +647,14 @@ def executar():
             msg = None
             ciclo_msg = 0
 
-            # Busca PING/PONG o tempo todo fora da sequencia de disparo. Na
-            # contagem e na ignicao o ARM (a cada 200 ms) ja e o keepalive, e
-            # um PING ali tira o radio do RX e pode perder ARM (timeout 500 ms).
-            if (estado not in (ESTADO_CONTAGEM, ESTADO_IGNICAO)
-                    and utime.ticks_diff(agora, t_ultimo_ping) >= INTERVALO_PING_MS):
+            # Busca o link so se o comando sumiu: ouvindo-o, a ignicao apenas
+            # responde. Nunca na contagem ou na queima, onde o ARM e o keepalive.
+            if (
+                estado not in (ESTADO_CONTAGEM, ESTADO_IGNICAO)
+                and (t_ultimo_link is None
+                     or utime.ticks_diff(agora, t_ultimo_link) > SILENCIO_PING_MS)
+                and utime.ticks_diff(agora, t_ultimo_ping) >= INTERVALO_PING_MS
+            ):
                 t_ultimo_ping = agora
                 _enviar(MSG_PING)
 
@@ -683,8 +690,13 @@ def executar():
                     rx_rej += 1
                     _debug("[RX] quadro ignorado")
 
+            # A ignicao so transmite logo depois de ouvir o comando: o canal e
+            # half-duplex e envios por conta propria colidem com ARM e PING.
             if msg == MSG_PING:
-                _enviar(MSG_PONG)
+                if estado == ESTADO_BLOQUEADO:
+                    _status(ESTADO_BLOQUEADO, ciclo_bloqueado or 0)
+                else:
+                    _enviar(MSG_PONG)
                 t_ultimo_link = agora
                 msg = None
 
@@ -728,8 +740,8 @@ def executar():
                 PIN_BUZZER.value(0)
 
                 if msg == MSG_ARM and ciclo_msg > 0 and ciclo_msg != ciclo_bloqueado:
+                    # So o ACK: um segundo quadro em seguida cobriria o proximo ARM.
                     _enviar(MSG_ACK, ciclo_msg)
-                    _status(ESTADO_CONTAGEM, ciclo_msg)
                     print("[ARM] Contagem de 10 s (ciclo {})".format(ciclo_msg))
                     _set_gate1(True)
                     t_inicio_contagem = agora
@@ -796,12 +808,13 @@ def executar():
                     PIN_LED_COUNT.value(1)
                     _iniciar_timer_ignicao()
                     _set_rele(True)
+                    utime.sleep_ms(TEMPO_RELE_FECHA_MS)
                     _set_gate2(True)
                     t_gate_on = utime.ticks_ms()
                     t_gate_off = None
-                    _status(ESTADO_IGNICAO, ciclo_atual)
                     print("[IGNICAO] Rele e Q1 acionados")
-                    t_inicio_ignicao = agora
+                    t_inicio_ignicao = utime.ticks_ms()
+                    status_ignicao_pendente = True
                     estado = ESTADO_IGNICAO
 
             elif estado == ESTADO_IGNICAO:
@@ -828,37 +841,40 @@ def executar():
                     estado = ESTADO_BLOQUEADO
                     continue
 
-                # Sem ACK durante a queima: o envio pode bloquear e esticar
-                # a janela de 2 s. O DONE/STATUS logo depois ja confirma o link.
+                # Um unico STATUS, no comeco da queima e logo apos um ARM. Sem
+                # ACK aqui: o envio bloqueia e esticaria a janela de 2 s.
+                if status_ignicao_pendente and msg == MSG_ARM:
+                    status_ignicao_pendente = False
+                    _status(ESTADO_IGNICAO, ciclo_atual)
+
                 if utime.ticks_diff(agora, t_inicio_ignicao) >= TEMPO_IGNICAO_MS:
                     _cancelar_timer_ignicao()
                     _set_gate2(False)
                     _set_rele(False)
                     _set_gate1(False)
                     _log_gate("fim normal")
-                    ciclo_done = ciclo_atual or 0
-                    for _ in range(3):
-                        _enviar(MSG_DONE, ciclo_done)
-                        utime.sleep_ms(80)
-                    _status(ESTADO_COMPLETO, ciclo_done)
                     print("[OK] Ignicao concluida")
-                    for _ in range(3):
-                        buzzer_bip(120)
-                        utime.sleep_ms(120)
                     t_fim = utime.ticks_ms()
                     t_ultimo_done = t_fim
-                    done_enviados = 3
+                    done_enviados = 0
                     estado = ESTADO_COMPLETO
 
             elif estado == ESTADO_COMPLETO:
                 PIN_LED_COUNT.value(0)
-                PIN_BUZZER.value(0)
-                if (
+                decorrido = utime.ticks_diff(agora, t_fim)
+                bip = decorrido < 6 * BIP_FIM_MS and (decorrido // BIP_FIM_MS) % 2 == 0
+                PIN_BUZZER.value(1 if bip else 0)
+
+                # DONE responde a cada ARM; a reserva cobre ARM perdido.
+                respondendo = msg == MSG_ARM and ciclo_msg == ciclo_atual
+                reserva = (
                     done_enviados < 5
                     and utime.ticks_diff(agora, t_ultimo_done) >= INTERVALO_DONE_MS
-                ):
+                )
+                if respondendo or reserva:
                     _enviar(MSG_DONE, ciclo_atual or 0)
-                    done_enviados += 1
+                    if not respondendo:
+                        done_enviados += 1
                     t_ultimo_done = agora
 
                 if utime.ticks_diff(agora, t_fim) >= TEMPO_POS_COMPLETO_MS:
@@ -874,13 +890,12 @@ def executar():
                 PIN_LED_COUNT.value(0)
                 PIN_BUZZER.value(0)
 
-                if utime.ticks_diff(agora, t_ultimo_status) >= INTERVALO_ACK_MS:
-                    _status(ESTADO_BLOQUEADO, ciclo_bloqueado or 0)
-                    t_ultimo_status = agora
-
                 if msg == MSG_ARM and ciclo_msg > 0:
                     if ciclo_msg == ciclo_bloqueado:
                         t_ultimo_arm_bloqueado = agora
+                        if utime.ticks_diff(agora, t_ultimo_status) >= INTERVALO_ACK_MS:
+                            _status(ESTADO_BLOQUEADO, ciclo_bloqueado)
+                            t_ultimo_status = agora
                     elif (
                         utime.ticks_diff(agora, t_ultimo_arm_bloqueado)
                         >= TEMPO_GAP_REARME_MS
